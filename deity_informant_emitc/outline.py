@@ -131,30 +131,6 @@ class _Captures:
                 b.ops[:] = [op for op in b.ops if op not in remove]
 
 
-def _redirect(op, target, make):
-    """Replace incoming edges to a join by argument-free call sites."""
-    sizes = []
-    keep = [] if op.name == "cf.br" else [0]
-    for i, (dst, indices, _) in enumerate(op.edges()):
-        if dst == target:
-            args = tuple(op.args[i] for i in indices)
-            op.succs[i] = make(op, args)
-            sizes.append(0)
-        else:
-            keep.extend(indices)
-            sizes.append(len(indices))
-    if len(keep) == len(op.args):
-        return
-    op.args = [op.args[i] for i in keep]
-    op.types = ([op.types[0][i] for i in keep], [])
-    if op.name != "cf.br":
-        op.properties["operandSegmentSizes"] = f"array<i32: 1, {sizes[0]}, {sum(sizes[1:])}>"
-        if op.name == "cf.switch":
-            op.properties["case_operand_segments"] = (
-                "array<i32: " + ", ".join(map(str, sizes[1:])) + ">"
-            )
-
-
 def _call(block, name, inputs, outputs, where):
     args = [v for v, _ in inputs]
     types = [t for _, t in inputs]
@@ -176,7 +152,6 @@ def _call(block, name, inputs, outputs, where):
 
 def _split(blocks, target, name, capture):
     by_name = {b.name: b for b in blocks}
-    first = by_name[target]
     active = set()
     queue = [target]
     while queue:
@@ -184,8 +159,8 @@ def _split(blocks, target, name, capture):
         if node not in active:
             active.add(node)
             queue.extend(by_name[node].ops[-1].succs)
-    body = [first] + [b for b in blocks if b.name in active and b is not first]
-    owner = [b for b in blocks if b.name not in active]
+    body, owner = _region(blocks, target, active)
+    first = body[0]
     # A shared predicate can survive a downstream cut. Its other callers
     # must retain their target when considering an enclosing continuation.
     if any(dst != target and dst in active for b in owner for dst in b.ops[-1].succs):
@@ -241,15 +216,13 @@ def _split(blocks, target, name, capture):
         return block.name
 
     for b in owner:
-        if target in b.ops[-1].succs:
-            _redirect(b.ops[-1], target, make)
+        b.ops[-1] = b.ops[-1].redirect(target, make)
     body[0].args += inputs
     blocks[:] = [*owner, *sites.values()]
     return None if direct else body
 
 
-def _arms(blocks, early=False):
-    """Visit nested single-entry arms inside out, without crossing loop headers."""
+def _dominance(blocks):
     entry = blocks[0].name
     graph = nx.DiGraph()
     graph.add_nodes_from(b.name for b in blocks)
@@ -257,6 +230,44 @@ def _arms(blocks, early=False):
     dom = nx.immediate_dominators(graph, entry)
     dom[entry] = entry
     frontier = nx.dominance_frontiers(graph, entry)
+    return graph, dom, frontier
+
+
+def _region(blocks, target, members):
+    """Partition blocks in source order with the outlined entry first."""
+    body, owner = [], []
+    for block in blocks:
+        if block.name == target:
+            body.insert(0, block)
+        elif block.name in members:
+            body.append(block)
+        else:
+            owner.append(block)
+    return body, owner
+
+
+def _boolean_exit(name, flag, where):
+    end = Block(name)
+    end.ops = [
+        Op("arith.constant", ["done"], [], f"value = {flag}", [], ([], ["i1"]), end, where=where),
+        Op("func.return", [], ["done"], "", [], (["i1"], []), end, where=where),
+    ]
+    return end
+
+
+def _counts(blocks, members):
+    controls = effects = 0
+    for block in blocks:
+        if block.name in members:
+            controls += len(block.ops[-1].succs) > 1
+            effects += sum(op.name in ("memref.store", "func.call") for op in block.ops)
+    return controls, effects
+
+
+def _arms(blocks, early=False):
+    """Visit nested single-entry arms inside out, without crossing loop headers."""
+    entry = blocks[0].name
+    graph, dom, frontier = _dominance(blocks)
     tree = nx.DiGraph((parent, n) for n, parent in dom.items() if n != entry)
     if not tree:
         return
@@ -294,9 +305,8 @@ def _arms(blocks, early=False):
 def _iteration(blocks, region, name, capture):
     """A shared loop exit can return the latch predicate on normal iterations."""
     target, members, exit_ = region
-    first = next(b for b in blocks if b.name == target)
-    body = [first] + [b for b in blocks if b.name in members and b is not first]
-    owner = [b for b in blocks if b.name not in members]
+    body, owner = _region(blocks, target, members)
+    first = body[0]
     if any(b.name == exit_ and b.args for b in owner):
         return None
     latches = [b for b in body if target in b.ops[-1].succs]
@@ -328,22 +338,8 @@ def _iteration(blocks, region, name, capture):
     latch.ops.append(
         Op("func.return", [], test.args[:1], "", [], (["i1"], []), latch, where=test.where)
     )
-    end = Block(exit_)
     value = "true" if test.succs[0] == exit_ else "false"
-    end.ops = [
-        Op(
-            "arith.constant",
-            ["done"],
-            [],
-            f"value = {value}",
-            [],
-            ([], ["i1"]),
-            end,
-            where=test.where,
-        ),
-        Op("func.return", [], ["done"], "", [], (["i1"], []), end, where=test.where),
-    ]
-    body.append(end)
+    body.append(_boolean_exit(exit_, value, test.where))
     inputs = capture(body, owner)
     site = Block(target, first.args)
     _call(site, name, first.args + inputs, ["i1"], test.where)
@@ -360,9 +356,8 @@ def _iteration(blocks, region, name, capture):
 def _arm(blocks, region, name, capture):
     target, members, exit_ = region
     by_name = {b.name: b for b in blocks}
-    first = by_name[target]
-    body = [first] + [b for b in blocks if b.name in members and b is not first]
-    owner = [b for b in blocks if b.name not in members]
+    body, owner = _region(blocks, target, members)
+    first = body[0]
     inputs = capture(body, owner)
     args = [(f"exit.{i}", t) for i, (_, t) in enumerate(by_name[exit_].args)]
     outputs = [t for _, t in args]
@@ -388,11 +383,7 @@ def _arm(blocks, region, name, capture):
 def _terminal_arms(blocks, predicate):
     """Separate branching subtrees whose only exit is a return."""
     entry = blocks[0].name
-    graph = nx.DiGraph()
-    graph.add_nodes_from(b.name for b in blocks)
-    graph.add_edges_from((b.name, s) for b in blocks for s in b.ops[-1].succs)
-    frontier = nx.dominance_frontiers(graph, entry)
-    dom = nx.immediate_dominators(graph, entry)
+    graph, dom, frontier = _dominance(blocks)
     for name in nx.dfs_postorder_nodes(graph, entry):
         if name == entry or frontier[name] - {name} or not graph.has_edge(dom[name], name):
             continue
@@ -402,13 +393,7 @@ def _terminal_arms(blocks, predicate):
         if graph.out_degree(parent) < 2:
             continue
         members = nx.descendants(graph, name) | {name}
-        branches = sum(len(b.ops[-1].succs) > 1 for b in blocks if b.name in members)
-        effects = sum(
-            inst.name in ("memref.store", "func.call")
-            for b in blocks
-            if b.name in members
-            for inst in b.ops
-        )
+        branches, effects = _counts(blocks, members)
         if branches > 1 or (graph.out_degree(parent) > 2 and effects > 1):
             yield name
 
@@ -434,13 +419,7 @@ def partition(module, op, ret):
         for region, split, switch in _arms(blocks):
             if split is _arm:
                 _, members, _ = region
-                controls = sum(len(b.ops[-1].succs) > 1 for b in blocks if b.name in members)
-                effects = sum(
-                    inst.name in ("memref.store", "func.call")
-                    for b in blocks
-                    if b.name in members
-                    for inst in b.ops
-                )
+                controls, effects = _counts(blocks, members)
                 if controls < 2 and not ((switch or controls) and effects > 1):
                     continue
             arm = split(blocks, region, next_name(), capture)
@@ -479,9 +458,8 @@ def partition(module, op, ret):
 def _fork(blocks, region, name, capture):
     """Return which argument-free exit a nested loop arm takes."""
     target, members, exits = region
-    first = next(b for b in blocks if b.name == target)
-    body = [first] + [b for b in blocks if b.name in members and b is not first]
-    owner = [b for b in blocks if b.name not in members]
+    body, owner = _region(blocks, target, members)
+    first = body[0]
     where = first.ops[-1].where
     used = set()
     for block in body:
@@ -494,21 +472,7 @@ def _fork(blocks, region, name, capture):
             used.update(term.succs)
     for dest, flag in zip(exits, ("true", "false"), strict=True):
         if dest in used:
-            end = Block(dest)
-            end.ops = [
-                Op(
-                    "arith.constant",
-                    [flag],
-                    [],
-                    f"value = {flag}",
-                    [],
-                    ([], ["i1"]),
-                    end,
-                    where=where,
-                ),
-                Op("func.return", [], [flag], "", [], (["i1"], []), end, where=where),
-            ]
-            body.append(end)
+            body.append(_boolean_exit(dest, flag, where))
     inputs = capture(body, owner)
     site = Block(target, first.args)
     _call(site, name, first.args + inputs, ["i1"], where)

@@ -1,9 +1,11 @@
 """Execution contracts for shared continuations, closed arms and loop exits."""
 
+from dataclasses import replace
+
 import pytest
 from test_generic_execution import execute
 
-from deity_informant_emitc import Options
+from deity_informant_emitc import Options, ir
 
 
 def test_crossing_switch_joins(tmp_path):
@@ -287,3 +289,27 @@ def test_shared_predicate_survives_enclosing_cut(tmp_path):
         }
         """,
     )
+
+
+def test_redirected_switch_survives_copy():
+    module = ir.parse("""
+        func.func @route(%key:i8,%x:i8,%y:i8) -> i8 {
+          cf.switch %key : i8, [default: ^a(%x:i8), 3:^b(%y:i8), 5:^a(%y:i8)]
+        ^a(%v:i8):
+          return %v : i8
+        ^b(%w:i8):
+          return %w : i8
+        }
+        """)
+    entry, left, right = module.regions[0][0].ops[0].regions[0]
+    switch = entry.ops[-1]
+    key, x, y = (arg for arg, _ in entry.args)
+    moved = switch.redirect(left.name, lambda _, args: "call" + args[0])
+    assert moved.args == [key, y]
+    assert moved.types == (["i8", "i8"], [])
+    assert replace(moved).edges() == [
+        ("call" + x, [], None),
+        (right.name, [1], 3),
+        ("call" + y, [], 5),
+    ]
+    assert switch.edges() == [(left.name, [1], None), (right.name, [2], 3), (left.name, [3], 5)]
