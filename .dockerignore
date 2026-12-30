@@ -1,0 +1,8 @@
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!deity_informant_emitc/
+!tests/
+**/__pycache__/
+**/*.pyc

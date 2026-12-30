@@ -1,0 +1,150 @@
+"""Compile integer expressions with strict C99 diagnostics and undefined-behaviour checks."""
+
+import subprocess
+
+import pytest
+
+from deity_informant_emitc.arithmetic import ctype, expression
+from deity_informant_emitc.ir import Op
+
+
+def _op(name, inputs, dst, prop=""):
+    return Op(f"arith.{name}", ["r"], list(inputs), prop, [], types=(inputs, [dst]))
+
+
+def _run(tmp_path, cases):
+    lines = [
+        "#include <stdint.h>",
+        "#include <limits.h>",
+        "#include <stddef.h>",
+        "#include <stdbool.h>",
+        "#include <assert.h>",
+        "int main(void) {",
+    ]
+    for op, args, expected in cases:
+        value = expression(op, args)
+        lines.append(f"assert(({value}) == ({expected}));")
+    lines.append("return 0; }")
+    exe = tmp_path / "arithmetic"
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c99",
+            "-pedantic-errors",
+            "-Wall",
+            "-Werror",
+            "-fsanitize=undefined",
+            "-fno-sanitize-recover=all",
+            "-O2",
+            "-x",
+            "c",
+            "-",
+            "-o",
+            str(exe),
+        ],
+        input="\n".join(lines),
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    subprocess.run([exe], check=True, timeout=10)
+
+
+def test_integer_operations(tmp_path):
+    cases = []
+    for name, typ, left, right, want in [
+        ("addi", "i1", "true", "true", "false"),
+        ("addi", "i8", "253 | 2", "3", "2"),
+        ("subi", "i16", "0", "1", "65535"),
+        ("muli", "i16", "65535", "65535", "1"),
+        ("muli", "i32", "UINT32_MAX", "UINT32_MAX", "1"),
+        ("subi", "index", "0", "1", "SIZE_MAX"),
+        ("addi", "i64", "UINT64_MAX", "1", "0"),
+        ("andi", "i8", "7", "8 | 3", "3"),
+        ("ori", "i8", "14", "2 + 1", "15"),
+        ("xori", "i8", "4 + 1", "3", "6"),
+        ("shli", "i16", "65535", "15", "32768"),
+        ("shli", "i32", "1", "31", "2147483648u"),
+        ("shrui", "i64", "UINT64_MAX", "63", "1"),
+        ("shrsi", "i64", "1ULL << 63", "63", "UINT64_MAX"),
+        ("shrsi", "i8", "0x83", "2", "0xe0"),
+        ("shrsi", "index", "SIZE_MAX", "3", "SIZE_MAX"),
+        ("shrsi", "i8", "0x7f", "2", "31"),
+        ("minsi", "i8", "0x80", "2", "128"),
+        ("maxsi", "i64", "UINT64_MAX", "0", "0"),
+        ("minui", "i8", "0x80", "2", "2"),
+        ("maxui", "i64", "UINT64_MAX", "0", "UINT64_MAX"),
+    ]:
+        cases.append((_op(name, [typ, typ], typ), [left, right], want))
+    cases.append((_op("select", ["i1", "i8", "i8"], "i8"), ["0", "2", "3"], "3"))
+    _run(tmp_path, cases)
+
+
+def test_extensions_truncation_and_literals(tmp_path):
+    cases = []
+    for name, src, dst, arg, want in [
+        ("extsi", "i1", "i32", "true", "UINT32_MAX"),
+        ("extsi", "i8", "i64", "0xfe", "UINT64_MAX - 1"),
+        ("extui", "i8", "i32", "255", "255"),
+        ("trunci", "i64", "i1", "2", "false"),
+        ("trunci", "i16", "i8", "0x184", "132"),
+        ("index_cast", "i8", "index", "0xff", "SIZE_MAX"),
+        ("index_castui", "i8", "index", "0xff", "255"),
+        ("index_castui", "index", "i8", "SIZE_MAX", "255"),
+    ]:
+        cases.append((_op(name, [src], dst), [arg], want))
+    for typ, value, want in [
+        ("i1", "true", "1"),
+        ("i1", "false", "0"),
+        ("i16", "-1", "65535"),
+        ("i64", "-9223372036854775808", "1ULL << 63"),
+        ("index", "-1", "SIZE_MAX"),
+    ]:
+        cases.append((_op("constant", [], typ, f"value = {value} : {typ}"), [], want))
+    _run(tmp_path, cases)
+
+
+def test_inlined_literals_preserve_width_and_poison_is_safe_to_evaluate(tmp_path):
+    one = expression(_op("constant", [], "i64", "value = 1 : i64"), [])
+    shift = _op("shrui", ["i64", "i64"], "i64")
+    _run(tmp_path, [(shift, [one, "63"], "0"), (shift, [one, "64"], "1")])
+
+
+def test_predicates(tmp_path):
+    cases = []
+    for a, b, truth in [
+        ("0x80", "0x7f", {1, 2, 3, 8, 9}),
+        ("1", "1", {0, 3, 5, 7, 9}),
+        ("0", "0xff", {1, 4, 5, 6, 7}),
+    ]:
+        for pred in range(10):
+            op = _op("cmpi", ["i8", "i8"], "i1", f"predicate = {pred} : i64")
+            cases.append((op, [a, b], int(pred in truth)))
+    _run(tmp_path, cases)
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        _op("constant", [], "i8"),
+        _op("unsupported", ["i8", "i8"], "i8"),
+        _op("extui", ["i16"], "i8"),
+        _op("trunci", ["i8"], "i16"),
+        _op("index_cast", ["i8"], "i16"),
+        _op("extsi", ["index"], "i64"),
+        _op("cmpi", ["i8", "i8"], "i1", "predicate = -1 : i64"),
+        _op("addi", ["i8", "i8"], "i16"),
+        _op("addi", ["i8", "i16"], "i8"),
+        _op("addi", ["i7", "i7"], "i7"),
+    ],
+)
+def test_invalid_signatures(op):
+    with pytest.raises(ValueError):
+        expression(op, ["0"] * len(op.args))
+
+
+def test_arity_and_unknown_type():
+    with pytest.raises(ValueError):
+        expression(_op("addi", ["i8", "i8"], "i8"), ["x"])
+    with pytest.raises(ValueError):
+        ctype("f32")

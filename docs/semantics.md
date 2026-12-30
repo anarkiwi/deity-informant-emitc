@@ -1,0 +1,55 @@
+# Compiler contract
+
+`emit(module, *, options=Options())` accepts a string containing one MLIR module. It
+runs LLVM 22's `mlir-opt` for verification and generic printing. The module
+declares every global, initializer, function, and external effect. A caller
+supplies ordinary definitions for external symbols when linking the C program.
+
+## Supported input
+
+- A flat `builtin.module` containing `func.func` and `memref.global`.
+  Use distinct C99 identifiers starting with a letter. Avoid reserved names,
+  macros and names declared in the C integer, boolean, limits and size headers.
+- Functions take and return scalar integers. Direct calls, recursive calls
+  and external declarations are supported. Multiple results share a C struct
+  per ordered type tuple. Include the generated header in the calling
+  translation unit to obtain the exact prototypes and result types.
+- Values use signless `i1`, `i8`, `i16`, `i32`, `i64` and `index`. The C
+  representations are `bool`, the corresponding `uintN_t` and `size_t`.
+  Use a C target with matching index width, eight-bit bytes and exact-width
+  unsigned types. Signed operations interpret operands as two's complement.
+- Integer operations include constants, addition, subtraction, multiplication,
+  bitwise and/or/xor, shifts, comparisons, min/max, selection, truncation,
+  extension and index casts. Arithmetic wraps at the result width. Signed
+  shifts and comparisons are implemented with unsigned operations.
+- Global memory supports dense static row-major arrays of positive rank,
+  `memref.get_global`, `memref.load` and `memref.store`. Each reference must
+  resolve to a global. Use explicit loads, shifts and masks for byte ordering.
+  Keep indices in range. Constant storage must never be written.
+- Control flow uses `cf.br`, `cf.cond_br`, `cf.switch` and `func.return`.
+  Edge arguments are assigned in parallel. A cycle needs one saved value.
+  Natural loops use structured C, with labels for remaining transfers.
+- `ub.poison` integer values are refined to zero and reported in diagnostics.
+  Out-of-range shifts use a reduced count. Equivalence applies only to
+  executions with defined MLIR behavior. Neither choice validates that
+  observable effects are independent of poison.
+- Unmodeled operations, properties, calling conventions and attributes are
+  outside the input contract. Normalize structured regions and dynamic
+  storage before calling the compiler. Unsupported input raises
+  `ValueError`. A missing tool raises `FileNotFoundError`.
+
+## Output
+
+`Result.source` is a complete compilation unit. `Result.header` contains
+the declarations needed by callers. Compile the implementation separately.
+`Result.source_map` maps one-based implementation line numbers to tuples of
+opaque MLIR location strings. Inlined operands may contribute more than one
+location. Unused operations may have no emitted line. The CLI serializes the
+map as JSON, whose keys are strings. `Result.diagnostics` lists refinements.
+
+`Options(structured=False, inline=False)` selects an explicit CFG with
+temporaries. The equivalent CLI flag is `--explicit`. Both options control
+presentation. Input types, control flow and effects come from MLIR alone.
+
+The module must be trusted. This package invokes a native compiler and
+generates code that can invoke declared external functions.
