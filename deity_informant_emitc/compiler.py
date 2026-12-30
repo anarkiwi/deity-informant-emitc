@@ -26,6 +26,7 @@ class Options:
     inline: bool = True
     scalarize: bool = False
     outline: bool = True
+    group_state: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +49,7 @@ def _symbol(op):
     return name
 
 
-def _array(op, name, scalar):
+def _array(op, name, scalar, member=False):
     typ = op.prop("type")
     match = re.fullmatch(r"memref<((?:[1-9][0-9]*x)+)(i[0-9]+|index)>", typ)
     if not match:
@@ -56,7 +57,7 @@ def _array(op, name, scalar):
     shape, element = match.groups()
     dims = list(map(int, shape[:-1].split("x")))
     value = op.prop("initial_value")
-    bounds = [] if scalar else (dims if value is not None else ["", *dims[1:]])
+    bounds = [] if scalar else (dims if member or value is not None else ["", *dims[1:]])
     decl = ctype(element) + " " + name + "".join(f"[{d}]" for d in bounds)
     if op.prop("constant") is not None:
         decl = "const " + decl
@@ -89,6 +90,7 @@ class Module:
         self.globals = set()
         self.scalars = set()
         self.constants = set()
+        self.members = {}
         self.functions = []
         self.pieces = {}
         ops = top.regions[0][0].ops
@@ -109,8 +111,11 @@ class Module:
                 )
                 if scalar:
                     self.scalars.add(name)
-                decl, init = _array(op, name, scalar)
-                if init is None:
+                member = options.group_state and not private and op.prop("constant") is None
+                decl, init = _array(op, name, scalar, member)
+                if member:
+                    self.members[name] = (decl, init, op.where)
+                elif init is None:
                     if private:
                         raise ValueError(f"missing private initializer for {name}")
                     self.declare("extern " + decl, False)
@@ -133,6 +138,8 @@ class Module:
                 if body:
                     self.functions.append((op, ret))
 
+        if self.members:
+            self._state(names)
         self.pure = {
             op.prop("sym_name")
             for op, _ in self.functions
@@ -145,6 +152,29 @@ class Module:
                 for inst in op.regions[0][0].ops
             )
         }
+
+    def _state(self, names):
+        """One public object with a common member order across compilation units."""
+        guard = "MLIR_STATE_MEMBERS_DEFINED"
+        if names.intersection(("mlir_state", guard)):
+            raise ValueError("symbol conflicts with grouped state")
+        initialized = {init is not None for _, init, _ in self.members.values()}
+        if len(initialized) != 1:
+            raise ValueError("grouped state must be declared or defined as a whole")
+        fields = [f"#ifndef {guard}", f"#define {guard}", "struct mlir_state {"]
+        fields.extend(f"    {decl};" for decl, _, _ in self.members.values())
+        fields.extend(("};", "#endif"))
+        self.lines.extend(fields)
+        self.header.extend(fields)
+        declaration = "extern struct mlir_state mlir_state;"
+        self.header.append(declaration)
+        if True in initialized:
+            self.write("struct mlir_state mlir_state = {")
+            for name, (_, init, loc) in self.members.items():
+                self.write(f"    .{name} = {init},", (loc,))
+            self.write("};")
+        else:
+            self.write(declaration)
 
     def declare(self, decl, private):
         self.lines.append(("static " if private else "") + decl + ";")

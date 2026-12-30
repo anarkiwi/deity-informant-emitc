@@ -245,10 +245,11 @@ class Function:
                 and op.res[0] in self.inline
             ):
                 self.foldable.add(op.res[0])
+            target = f"mlir_state.{array}" if array in self.module.members else array
             if array in self.module.scalars:
-                rhs = array if op.args[-1] in self.zeros else f"(&{array})[{indices[0]}]"
+                rhs = target if op.args[-1] in self.zeros else f"(&{target})[{indices[0]}]"
             else:
-                rhs = array + "".join(f"[{idx}]" for idx in indices)
+                rhs = target + "".join(f"[{idx}]" for idx in indices)
             if store:
                 rhs = f"{rhs} = {args[0]}"
         else:
