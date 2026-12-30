@@ -336,7 +336,7 @@ class Function:
             typ = next(ctype(t) for v, t in args if self.values.get(v) == dst)
             for edge in edges:
                 src = self.transfers(*edge.value, edge.op).get(dst, dst)
-                choices.append(f"({typ})({src})")
+                choices.append(src if src.isidentifier() else f"({typ})({src})")
                 origins.extend((*self.locations(edge.op), edge.op.where))
             condition = self.values[op.args[0]]
             self.line(
