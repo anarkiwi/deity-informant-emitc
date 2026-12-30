@@ -234,3 +234,206 @@ def test_dense_index_splat(tmp_path):
     """,
         "int main(void) { assert(offset(1) == 17); }",
     )
+
+
+def test_scalar_storage_across_units(tmp_path):
+    options = Options(scalarize=True)
+    access = """
+    memref.global @cell : memref<1xi8>
+    func.func @take(%value:i8) -> i8 {
+      %cell = memref.get_global @cell : memref<1xi8>
+      %zero = arith.constant 0 : index
+      %old = memref.load %cell[%zero] : memref<1xi8>
+      memref.store %value, %cell[%zero] : memref<1xi8>
+      return %old : i8
+    }
+    """
+    definition = "memref.global @cell : memref<1xi8> = dense<37>"
+    assert "cell[1]" in emit(definition).source
+    driver = emit(definition, options=options).source
+    result = execute(
+        tmp_path,
+        access,
+        driver + """
+        int main(void) {
+            assert(take(91) == 37);
+            assert(cell == 91);
+        }
+        """,
+        options,
+    )
+    assert "extern uint8_t cell;" in result.header
+    assert "cell[" not in result.source
+
+
+DESCENDING = """
+func.func private @visit(i8)
+func.func @walk() {
+  %start = arith.constant 15 : i8
+  %step = arith.constant -7 : i8
+  %limit = arith.constant 7 : i8
+  cf.br ^loop(%start : i8)
+^loop(%counter:i8):
+  func.call @visit(%counter) : (i8) -> ()
+  %next = arith.addi %counter, %step : i8
+  %stop = arith.cmpi ult,%counter,%limit : i8
+  cf.cond_br %stop, ^done, ^loop(%next : i8)
+^done:
+  return
+}
+"""
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_counted_wrap(tmp_path, live):
+    program = DESCENDING
+    if live:
+        program = program.replace("^done:\n", "^done:\n  func.call @visit(%counter) : (i8) -> ()\n")
+    result = execute(
+        tmp_path,
+        program,
+        """
+    static unsigned n;
+    void visit(uint8_t x) {
+        static const unsigned expected[] = {15,8,1,1};
+        assert(n < 4 && x == expected[n++]);
+    }
+    int main(void) { walk(); assert(n == COUNT); }
+    """.replace("COUNT", str(4 if live else 3)),
+    )
+    assert ("for (uint8_t" in result.source) != live
+
+
+def test_short_circuit_store(tmp_path):
+    program = """
+    memref.global @state : memref<1xi8> = dense<2>
+    func.func @step(%enable:i1) -> i8 {
+      %slot = memref.get_global @state : memref<1xi8>
+      %index = arith.constant 0 : index
+      %zero = arith.constant 0 : i8
+      %one = arith.constant 1 : i8
+      cf.cond_br %enable, ^update, ^done
+    ^update:
+      %x = memref.load %slot[%index] : memref<1xi8>
+      %next = arith.subi %x,%one : i8
+      memref.store %next,%slot[%index] : memref<1xi8>
+      %test = arith.cmpi eq,%next,%zero : i8
+      cf.cond_br %test, ^hit, ^done
+    ^hit:
+      return %one : i8
+    ^done:
+      return %zero : i8
+    }
+    """
+    result = execute(
+        tmp_path,
+        program,
+        """
+    int main(void) {
+       assert(!step(false) && state == 2);
+       assert(!step(true) && state == 1);
+       assert(step(true) && state == 0);
+       assert(!step(true) && state == 255);
+    }
+    """,
+        Options(scalarize=True),
+    )
+    assert "&&" in result.source
+
+
+def test_snapshot_across_write_and_call(tmp_path):
+    program = """
+    memref.global @cell : memref<1xi8> = dense<12>
+    func.func private @mutate()
+    func.func @snapshot(%x:i8) -> i16 {
+      %p = memref.get_global @cell : memref<1xi8>
+      %i = arith.constant 0 : index
+      %first = memref.load %p[%i] : memref<1xi8>
+      memref.store %x,%p[%i] : memref<1xi8>
+      %second = memref.load %p[%i] : memref<1xi8>
+      func.call @mutate() : () -> ()
+      %a = arith.extui %first : i8 to i16
+      %b = arith.extui %second : i8 to i16
+      %result = arith.muli %a,%b : i16
+      return %result : i16
+    }
+    """
+    execute(
+        tmp_path,
+        program,
+        """
+    void mutate(void) { cell = 55; }
+    int main(void) {
+        assert(snapshot(100) == 1200);
+        assert(snapshot(255) == 14025);
+    }
+    """,
+        Options(scalarize=True),
+    )
+
+
+def test_parameter_parallel_swap(tmp_path):
+    program = """
+    func.func @swap(%a:i8,%b:i8,%repeat:i1) -> i8 {
+      %stop = arith.constant false
+      cf.br ^loop(%a,%b,%repeat:i8,i8,i1)
+    ^loop(%x:i8,%y:i8,%more:i1):
+      cf.cond_br %more, ^loop(%y,%x,%stop:i8,i8,i1), ^end
+    ^end:
+      return %x : i8
+    }
+    """
+    result = execute(
+        tmp_path,
+        program,
+        """
+    int main(void) {
+        assert(swap(111,222,false) == 111);
+        assert(swap(111,222,true) == 222);
+    }
+    """,
+    )
+    assert "mlir_arg0 = mlir_arg1;" in result.source
+
+
+def test_pure_call_and_constant_edge(tmp_path):
+    program = """
+    memref.global @cell : memref<1xi8> = dense<9>
+    func.func private @wide(%x:i8) -> i16 {
+      %v = arith.extui %x : i8 to i16
+      return %v : i16
+    }
+    func.func @step(%change:i1) -> i16 {
+      %i = arith.constant 0 : index
+      %p = memref.get_global @cell : memref<1xi8>
+      %inc = arith.constant 7 : i8
+      %old = memref.load %p[%i] : memref<1xi8>
+      %prev = func.call @wide(%old) : (i8) -> i16
+      cf.cond_br %change, ^init, ^end(%inc:i8)
+    ^init:
+      memref.store %inc,%p[%i] : memref<1xi8>
+      cf.br ^end(%inc:i8)
+    ^end(%n:i8):
+      %delta = func.call @wide(%n) : (i8) -> i16
+      %val = arith.addi %delta,%prev : i16
+      return %val : i16
+    }
+    """
+    result = execute(
+        tmp_path,
+        program,
+        """
+    int main(void) {
+        assert(step(false) == 16 && cell == 9);
+        assert(step(true) == 16 && cell == 7);
+        assert(step(false) == 14);
+    }
+    """,
+        Options(scalarize=True),
+    )
+    assert "wide(7u)" in result.source
+
+
+def test_implicit_return_location():
+    result = emit('module { func.func @finish() { return loc("exit") } }')
+    assert result.source_map[len(result.source.splitlines())] == ('"exit"',)

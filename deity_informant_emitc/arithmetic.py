@@ -21,10 +21,10 @@ def ctype(typ: str) -> str:
     return _TYPES[typ]
 
 
-def _cast(typ, value):
+def _cast(typ, value, converted=False):
     if typ == "i1":
         return f"((bool)(({value}) & 1u))"
-    return f"(({ctype(typ)})({value}))"
+    return value if converted else f"(({ctype(typ)})({value}))"
 
 
 def _promote(typ, value):
@@ -43,10 +43,10 @@ def _compare(pred, typ, a, b):
     if 2 <= pred <= 5:
         sign = _sign(typ)
         a, b = f"({a} ^ {sign})", f"({b} ^ {sign})"
-    return f"({a} {_PREDICATE[pred]} {b})"
+    return f"{a} {_PREDICATE[pred]} {b}"
 
 
-def _convert(name, src, dst, value):
+def _convert(name, src, dst, value, converted):
     if name in ("arith.index_cast", "arith.index_castui"):
         valid = (src == "index") != (dst == "index")
     elif "index" in (src, dst):
@@ -60,12 +60,14 @@ def _convert(name, src, dst, value):
     if name in ("arith.extsi", "arith.index_cast"):
         sign = _sign(src)
         value = f"({_promote(dst, value)} ^ {sign}) - {sign}"
-    return _cast(dst, value)
+    return _cast(dst, value, converted)
 
 
-def _shift(name, typ, value, count):
+def _shift(name, typ, value, count, promoted):
     # Oversized shifts produce poison in MLIR. Keep speculative C evaluation defined.
-    if typ == "index":
+    if typ != "index" and count.strip("()").rstrip("ul").isdecimal():
+        count = str(int(count.strip("()").rstrip("ul")) % _WIDTH[typ])
+    elif typ == "index":
         count = f"({count} % (sizeof(size_t) * CHAR_BIT))"
     else:
         count = f"({count} & {_WIDTH[typ] - 1}u)"
@@ -73,7 +75,7 @@ def _shift(name, typ, value, count):
         sign = _sign(typ)
         return f"(({value} ^ {sign}) >> {count}) - ({sign} >> {count})"
     if name == "arith.shli":
-        return f"{_promote(typ, value)} << {count}"
+        return f"{value if promoted else _promote(typ, value)} << {count}"
     return f"{value} >> {count}"
 
 
@@ -83,7 +85,7 @@ def _property(op, key):
     return op.int_prop(key)
 
 
-def expression(op, args: list[str]) -> str:
+def expression(op, args: list[str], *, converted=False, promoted=()) -> str:
     """Lower typed operands. Min/max reuse operands and shrsi reuses its count."""
     inputs, outputs = op.types
     if len(outputs) != 1 or len(inputs) != len(args):
@@ -92,7 +94,7 @@ def expression(op, args: list[str]) -> str:
     ctype(dst)
     for typ in inputs:
         ctype(typ)
-    values = [x if x.isidentifier() else f"({x})" for x in args]
+    values = [x if x.isidentifier() or x.rstrip("ul").isdecimal() else f"({x})" for x in args]
     name = op.name
     if name == "arith.constant" and not args:
         value = _property(op, "value")
@@ -104,9 +106,13 @@ def expression(op, args: list[str]) -> str:
         suffix = {"i32": "ul", "i64": "ull"}.get(dst, "u")
         return f"{value}{suffix}"
     if len(args) == 1:
-        return _convert(name, inputs[0], dst, values[0])
+        return _convert(name, inputs[0], dst, values[0], converted)
     if name == "arith.select" and tuple(inputs) == ("i1", dst, dst):
         cond, yes, no = values
+        if dst != "i1" and args[2] in ("0u", "0ul", "0ull") and args[1].rstrip("ul").isdecimal():
+            return f"({cond} * {args[1]})"
+        if dst != "i1" and args[1] in ("0u", "0ul", "0ull") and args[2].rstrip("ul").isdecimal():
+            return f"(!{cond} * {args[2]})"
         return f"({cond} ? {yes} : {no})"
     if len(args) != 2 or inputs[0] != inputs[1]:
         raise ValueError(f"invalid operands for {name}")
@@ -120,11 +126,35 @@ def expression(op, args: list[str]) -> str:
         if opchar in ("&", "|", "^"):
             return f"({a} {opchar} {b})"
         if opchar == "*" or dst not in ("i1", "i8"):
-            a = _promote(dst, a)
-        return _cast(dst, f"{a} {opchar} {b}")
+            if not any(promoted) and not (
+                dst in ("i8", "i16") and any(x.endswith("u") and x[:-1].isdecimal() for x in (a, b))
+            ):
+                a = _promote(dst, a)
+        return _cast(dst, f"{a} {opchar} {b}", converted)
     if name in _MINMAX:
         test = _compare(_MINMAX[name], dst, a, b)
         return f"({test} ? {a} : {b})"
     if name in ("arith.shli", "arith.shrui", "arith.shrsi"):
-        return _cast(dst, _shift(name, dst, a, b))
+        return _cast(dst, _shift(name, dst, a, b, promoted and promoted[0]), converted)
     raise ValueError(f"unsupported integer operation {name}")
+
+
+def sign_test(op, values, constants, shifts):
+    """Fold comparisons that separate negative and nonnegative multiples of 2**k."""
+    pred = op.int_prop("predicate")
+    width = _WIDTH.get(op.types[0][0])
+    if not width or pred not in (2, 3, 4, 5):
+        return None
+    arg, limit = op.args
+    if limit not in constants:
+        if arg not in constants:
+            return None
+        limit, arg = arg, limit
+        pred = {2: 4, 3: 5, 4: 2, 5: 3}[pred]
+    operand, shift = shifts.get(arg, (values[arg], 0))
+    cutoff = constants[limit] + (pred in (3, 4))
+    if not 0 <= shift < width or not -(1 << shift) < cutoff <= 0:
+        return None
+    mask = 1 << (width - 1 - shift)
+    test = "!=" if pred in (2, 3) else "=="
+    return f"((({operand}) & {mask}u) {test} 0u)"
