@@ -418,7 +418,7 @@ def partition(module, op, ret):
     blocks = op.regions[0]
     if module.options.outline and module.options.structured and module.options.inline:
         owner = op.prop("sym_name")
-        capture = _Captures(module.constants)
+        capture = _Captures(() if module.options.preserve_loads else module.constants)
         names = []
 
         def next_name():

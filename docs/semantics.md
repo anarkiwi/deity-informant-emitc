@@ -77,3 +77,12 @@ code. The caller supplies the same shapes, element types, scalarization
 and grouped state layout. The implementation omits redundant data declarations
 and keeps forward declarations for calls to later functions. The returned
 header still declares public functions.
+
+## Read instrumentation
+
+Use `Options(preserve_loads=True)` to trace reads in generated C.
+The expression builder keeps loads in temporaries and outlined functions
+receive the values of earlier loads. This includes reads of constant
+arrays. Instrument the emitted source before compiling it. The C objects
+remain ordinary nonvolatile storage, so a native optimizer can eliminate
+unused reads.

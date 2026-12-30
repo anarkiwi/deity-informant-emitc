@@ -1,6 +1,9 @@
 """Execution contracts for shared continuations, closed arms and loop exits."""
 
+import pytest
 from test_generic_execution import execute
+
+from deity_informant_emitc import Options
 
 
 def test_crossing_switch_joins(tmp_path):
@@ -113,7 +116,8 @@ def test_loop_exits_keep_iteration_order(tmp_path):
     assert result.pieces["count"] and "for (;;)" in result.source
 
 
-def test_immutable_address_and_mutable_live_in(tmp_path):
+@pytest.mark.parametrize("preserve", [False, True])
+def test_immutable_address_and_mutable_live_in(tmp_path, preserve):
     result = execute(
         tmp_path,
         """
@@ -149,8 +153,13 @@ def test_immutable_address_and_mutable_live_in(tmp_path):
             assert(lookup(0,0,0)==6);
         }
         """,
+        Options(preserve_loads=preserve),
     )
     assert result.pieces["lookup"]
+    if preserve:
+        body = result.source.split("uint8_t lookup(", 1)[1]
+        assert body.count("lut[") == 1
+        assert body.index("lut[") < body.index("if (")
 
 
 def test_iteration_predicate_exits(tmp_path):
