@@ -81,6 +81,13 @@ def _match(actions, bounds, defs, incoming, fn):
         return None
     blocks = {block for _, kind, block, _ in body[:tail] if kind == "block"}
     if any(
+        counter in fn.operands.get(latch.args[i], (latch.args[i],))
+        for _, kind, edge, op in actions[end + 1 :]
+        if kind == "copy" and op is latch
+        for i in edge[1]
+    ):
+        return None
+    if any(
         counter in fn.operands.get(a, (a,))
         for block in fn.blocks
         if block not in blocks
@@ -105,6 +112,14 @@ def _match(actions, bounds, defs, incoming, fn):
     return var, line, locations, len(body) - tail
 
 
+def _local(fn, value):
+    """An expression can refer to a field of a block-local multiple result."""
+    return any(
+        fn.values.get(v, "").partition(".")[0] in fn.local_defs
+        for v in fn.operands.get(value, (value,))
+    )
+
+
 def _single_exit(actions, fn):
     """Move work on a loop's sole break edge after the loop."""
     opened = {}
@@ -127,6 +142,11 @@ def _single_exit(actions, fn):
             if any(
                 k == "block" and any(not op.res or op.res[0] not in fn.inline for op in b.ops[:-1])
                 for _, k, b, _ in move
+            ):
+                continue
+            if any(
+                k == "select" or (op and any(_local(fn, arg) for arg in op.args))
+                for _, k, _, op in move
             ):
                 continue
             moved = {b.name for _, k, b, _ in move if k == "block"}
@@ -180,10 +200,7 @@ def _post_test(actions, fn):
                 continue
             if any(k == "goto" or x == "continue;" for _, k, x, _ in actions[start + 1 : i - 3]):
                 continue
-            deps = fn.operands.get(branch.args[0], ())
-            if branch.args[0] not in fn.inline or any(
-                fn.values.get(v) in fn.local_defs for v in deps
-            ):
+            if branch.args[0] not in fn.inline or _local(fn, branch.args[0]):
                 continue
             actions[start] = (depth, "line", "do {", branch)
             actions[i - 3 : i] = [(depth, "skip", None, None)] * 3

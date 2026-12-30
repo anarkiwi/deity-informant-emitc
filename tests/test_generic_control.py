@@ -523,3 +523,52 @@ def test_shifted_sign(tmp_path, comparison, limit, shift, expected):
     )
     if mask:
         assert f"& {mask}u" in result.source
+
+
+def test_single_copy_selection(tmp_path):
+    result = execute(
+        tmp_path,
+        """
+        func.func @pick(%test:i1, %a:i8, %b:i8) -> i8 {
+            %sum = arith.addi %a, %b : i8
+            %n = arith.constant 5 : i8
+            cf.cond_br %test, ^join(%sum:i8), ^join(%n:i8) loc("choice")
+        ^join(%value:i8):
+            return %value : i8
+        }
+    """,
+        """
+        int main(void) {
+            assert(pick(0,5,10) == 5);
+            assert(pick(1,5,10) == 15);
+            assert(pick(1,255,1) == 0);
+        }
+    """,
+    )
+    assert " ? " in result.source
+    assert any('"choice"' in origins for origins in result.source_map.values())
+
+
+def test_exit_copy_of_local_result(tmp_path):
+    execute(
+        tmp_path,
+        """
+        func.func private @pair(%x:i8) -> (i8,i8) {
+            %one = arith.constant 1 : i8
+            %y = arith.addi %x,%one : i8
+            return %x,%y : i8,i8
+        }
+        func.func @last(%n:i8) -> i8 {
+            %one = arith.constant 1 : i8
+            cf.br ^loop(%n:i8)
+        ^loop(%x:i8):
+            %pair:2 = func.call @pair(%x) : (i8) -> (i8,i8)
+            %next = arith.subi %x,%one : i8
+            %done = arith.cmpi eq,%x,%one : i8
+            cf.cond_br %done, ^exit(%pair#1:i8), ^loop(%next:i8)
+        ^exit(%result:i8):
+            return %result : i8
+        }
+        """,
+        "int main(void) { assert(last(3) == 2); }",
+    )

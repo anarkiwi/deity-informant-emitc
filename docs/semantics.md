@@ -70,3 +70,10 @@ scalarization setting. One unit defines the complete state and all other
 units declare it. Private globals and constants retain their own linkage.
 The identifiers `mlir_state` and `MLIR_STATE_MEMBERS_DEFINED` are reserved
 in this mode.
+
+Use `Options(imported_data=True)` when the translation unit includes
+definitions or declarations of every external memref before the generated
+code. The caller supplies the same shapes, element types, scalarization
+and grouped state layout. The implementation omits redundant data declarations
+and keeps forward declarations for calls to later functions. The returned
+header still declares public functions.
