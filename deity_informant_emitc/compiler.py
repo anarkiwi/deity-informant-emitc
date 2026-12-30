@@ -50,10 +50,11 @@ def _array(op, name):
         raise ValueError(f"expected dense static memref, got {typ}")
     shape, element = match.groups()
     dims = list(map(int, shape[:-1].split("x")))
-    decl = ctype(element) + " " + name + "".join(f"[{d}]" for d in dims)
+    value = op.prop("initial_value")
+    bounds = dims if value is not None else ["", *dims[1:]]
+    decl = ctype(element) + " " + name + "".join(f"[{d}]" for d in bounds)
     if op.prop("constant") is not None:
         decl = "const " + decl
-    value = op.prop("initial_value")
     if value is None:
         return decl, None
     if not value.startswith("dense<"):

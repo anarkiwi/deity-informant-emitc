@@ -109,7 +109,7 @@ class Op:
         elif value.startswith("dense<"):
             body, _, shape = value[6:].partition("> : ")
             if body and not body.startswith("["):
-                dims = shape.split("<", 1)[1].split("x")[:-1]
+                dims = re.findall(r"([0-9]+)x", shape)
                 return [_integer(body)] * prod(map(int, dims))
             body = body.replace("[", "").replace("]", "")
         else:

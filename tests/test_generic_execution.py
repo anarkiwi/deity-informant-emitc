@@ -196,3 +196,41 @@ def test_partial_values(tmp_path):
 def test_diagnostics(source):
     with pytest.raises(ValueError):
         emit(source)
+
+
+def test_external_array_preserves_stride_and_leaves_outer_bound_to_owner(tmp_path):
+    text = """
+    memref.global constant @values : memref<2x3xi16>
+    func.func @lookup(%i:index) -> i16 {
+        %a = memref.get_global @values : memref<2x3xi16>
+        %k = arith.constant 2 : index
+        %v = memref.load %a[%i,%k] : memref<2x3xi16>
+        return %v : i16
+    }
+    """
+    result = execute(
+        tmp_path,
+        text,
+        """
+    const uint16_t values[2][3] = {{0,1,2},{3,4,5}};
+    int main(void) { assert(lookup(1) == 5); }
+    """,
+    )
+    assert "extern const uint16_t values[][3];" in result.source
+    assert emit(text.replace("2x3", "7x3")).source == result.source
+
+
+def test_dense_index_splat(tmp_path):
+    execute(
+        tmp_path,
+        """
+    memref.global constant @bases : memref<2x3xindex> = dense<17>
+    func.func @offset(%i:index) -> index {
+        %ref = memref.get_global @bases : memref<2x3xindex>
+        %two = arith.constant 2 : index
+        %v = memref.load %ref[%i,%two] : memref<2x3xindex>
+        return %v : index
+    }
+    """,
+        "int main(void) { assert(offset(1) == 17); }",
+    )
