@@ -218,3 +218,19 @@ def test_external_array_preserves_stride_and_leaves_outer_bound_to_owner(tmp_pat
     )
     assert "extern const uint16_t values[][3];" in result.source
     assert emit(text.replace("2x3", "7x3")).source == result.source
+
+
+def test_dense_index_splat(tmp_path):
+    execute(
+        tmp_path,
+        """
+    memref.global constant @bases : memref<2x3xindex> = dense<17>
+    func.func @offset(%i:index) -> index {
+        %ref = memref.get_global @bases : memref<2x3xindex>
+        %two = arith.constant 2 : index
+        %v = memref.load %ref[%i,%two] : memref<2x3xindex>
+        return %v : index
+    }
+    """,
+        "int main(void) { assert(offset(1) == 17); }",
+    )
