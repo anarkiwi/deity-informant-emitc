@@ -186,6 +186,10 @@ def _split(blocks, target, name, capture):
             queue.extend(by_name[node].ops[-1].succs)
     body = [first] + [b for b in blocks if b.name in active and b is not first]
     owner = [b for b in blocks if b.name not in active]
+    # A shared predicate can survive a downstream cut. Its other callers
+    # must retain their target when considering an enclosing continuation.
+    if any(dst != target and dst in active for b in owner for dst in b.ops[-1].succs):
+        return None
     outputs = next((b.ops[-1].types[0] for b in body if b.ops[-1].name == "func.return"), None)
     if outputs is None:
         return None
