@@ -242,3 +242,39 @@ def test_terminal_loop_has_independent_entry(tmp_path):
         }
         """,
     )
+
+
+def test_shared_predicate_survives_enclosing_cut(tmp_path):
+    execute(
+        tmp_path,
+        """
+        func.func @choose(%a:i1,%b:i1,%c:i1,%d:i1) -> i1 {
+          cf.cond_br %a, ^left, ^right
+        ^left:
+          cf.cond_br %b, ^middle, ^other
+        ^right:
+          cf.cond_br %c, ^middle, ^tail
+        ^other:
+          return %c:i1
+        ^middle:
+          cf.cond_br %d, ^tail, ^early
+        ^early:
+          return %a:i1
+        ^tail:
+          cf.cond_br %b, ^one, ^two
+        ^one:
+          return %d:i1
+        ^two:
+          return %a:i1
+        }
+        """,
+        """
+        int main(void){
+            for(unsigned i=0;i<16;i++){
+                bool a=i&1,b=i&2,c=i&4,d=i&8;
+                bool tail=b ? d : a, middle=d ? tail : a;
+                assert(choose(a,b,c,d)==(a ? (b ? middle : c) : (c ? middle : tail)));
+            }
+        }
+        """,
+    )

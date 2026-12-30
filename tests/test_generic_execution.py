@@ -437,3 +437,22 @@ def test_pure_call_and_constant_edge(tmp_path):
 def test_implicit_return_location():
     result = emit('module { func.func @finish() { return loc("exit") } }')
     assert result.source_map[len(result.source.splitlines())] == ('"exit"',)
+
+
+def test_scalar_constant_wraps_in_narrow_destination(tmp_path):
+    execute(
+        tmp_path,
+        """
+        memref.global constant @mask : memref<1xi8> = dense<31>
+        func.func @scale() -> i8 {
+            %i = arith.constant 0 : index
+            %g = memref.get_global @mask : memref<1xi8>
+            %c = memref.load %g[%i] : memref<1xi8>
+            %s = arith.constant 4 : i8
+            %r = arith.shli %c, %s : i8
+            return %r : i8
+        }
+        """,
+        "int main(void) { assert(scale() == 240); }",
+        Options(scalarize=True),
+    )

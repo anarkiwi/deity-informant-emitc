@@ -27,6 +27,7 @@ class Function:
         self.local_defs = set()
         self.zeros = set()
         self.constants = {}
+        self.foldable = set()
         self.shifts = {}
         self.name = op.prop("sym_name")
         self.params = []
@@ -63,6 +64,7 @@ class Function:
                     name = f"{module.prefix}arg{i}"
                     self.params.append(f"{ctype(t)} {name}")
                 elif v in self.literals:
+                    self.foldable.add(v)
                     name = expression(self.literals[v], [])
                     self.origins[v] = (self.literals[v].where,)
                 elif self.uses[v]:
@@ -127,6 +129,7 @@ class Function:
         for v, typ in zip(op.res, op.types[1], strict=True):
             ctype(typ)
             if op.name in ("arith.constant", "ub.poison"):
+                self.foldable.add(v)
                 if op.name == "ub.poison":
                     self.module.diagnostics.append(f"{self.name}: refined {typ} poison to zero")
                     self.values[v] = f"(({ctype(typ)})0)"
@@ -191,13 +194,19 @@ class Function:
             return
         if op.res and op.res[0] in self.forwarded:
             v = op.res[0]
+            if op.args[0] in self.foldable:
+                self.foldable.add(v)
             self.values[v] = self.values[op.args[0]]
             self.origins[v] = (*self.locations(op), op.where)
             return
         args = [self.values[a] for a in op.args]
         origins = (*self.locations(op), *self.shared.get(op, ()))
         if op.name.startswith("arith."):
-            converted = self.converted(op)
+            # C compilers diagnose implicit narrowing of folded constants.
+            foldable = all(v in self.foldable for v in op.args)
+            if foldable and op.res[0] in self.inline:
+                self.foldable.add(op.res[0])
+            converted = not foldable and self.converted(op)
             promoted = [arg in self.promoted for arg in op.args]
             if (
                 op.name in ("arith.andi", "arith.ori", "arith.xori")
@@ -229,6 +238,13 @@ class Function:
             array, *indices = args[int(store) :]
             if array not in self.module.globals:
                 raise ValueError("expected a global memory reference")
+            if (
+                not store
+                and array in self.module.constants
+                and array in self.module.scalars
+                and op.res[0] in self.inline
+            ):
+                self.foldable.add(op.res[0])
             if array in self.module.scalars:
                 rhs = array if op.args[-1] in self.zeros else f"(&{array})[{indices[0]}]"
             else:
