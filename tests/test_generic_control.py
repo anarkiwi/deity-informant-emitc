@@ -572,3 +572,29 @@ def test_exit_copy_of_local_result(tmp_path):
         """,
         "int main(void) { assert(last(3) == 2); }",
     )
+
+
+def test_choice_preserves_declared_type(tmp_path):
+    result = execute(
+        tmp_path,
+        """
+        memref.global @data : memref<2xi8> = dense<[3,4]>
+        func.func @choose(%test:i1, %x:i8) -> i8 {
+            %p = memref.get_global @data : memref<2xi8>
+            %i = arith.constant 1 : index
+            %v = memref.load %p[%i] : memref<2xi8>
+            cf.cond_br %test, ^join(%v:i8), ^join(%x:i8)
+        ^join(%t:i8):
+            %r = arith.addi %t,%x : i8
+            return %r : i8
+        }
+        """,
+        """
+        int main(void) {
+            assert(choose(1,2) == 6);
+            assert(choose(0,2) == 4);
+        }
+        """,
+    )
+    assert " ? " in result.source
+    assert "(uint8_t)(mlir_arg1)" not in result.source
