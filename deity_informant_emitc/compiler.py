@@ -1,12 +1,14 @@
 """C declarations, data definitions and module-level emission."""
 
 import re
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from math import prod
 
 from . import ir
 from .arithmetic import ctype
 from .function import Function
+from .outline import partition
 
 _HEADERS = "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <limits.h>\n"
 _KEYWORDS = frozenset("""
@@ -22,6 +24,8 @@ class Options:
 
     structured: bool = True
     inline: bool = True
+    scalarize: bool = False
+    outline: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +34,7 @@ class Result:
     header: str
     source_map: dict[int, tuple[str, ...]]
     diagnostics: tuple[str, ...]
+    pieces: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _symbol(op):
@@ -43,7 +48,7 @@ def _symbol(op):
     return name
 
 
-def _array(op, name):
+def _array(op, name, scalar):
     typ = op.prop("type")
     match = re.fullmatch(r"memref<((?:[1-9][0-9]*x)+)(i[0-9]+|index)>", typ)
     if not match:
@@ -51,7 +56,7 @@ def _array(op, name):
     shape, element = match.groups()
     dims = list(map(int, shape[:-1].split("x")))
     value = op.prop("initial_value")
-    bounds = dims if value is not None else ["", *dims[1:]]
+    bounds = [] if scalar else (dims if value is not None else ["", *dims[1:]])
     decl = ctype(element) + " " + name + "".join(f"[{d}]" for d in bounds)
     if op.prop("constant") is not None:
         decl = "const " + decl
@@ -62,10 +67,12 @@ def _array(op, name):
     vals = op.ints("initial_value")
     if len(vals) != prod(dims):
         raise ValueError(f"invalid element count for {name}")
-    if not any(vals):
+    if not scalar and not any(vals):
         return decl, "{0}"
     width = None if element == "index" else int(element[1:])
     values = [str(v % (1 << width) if width else v) + ("ULL" if width == 64 else "") for v in vals]
+    if scalar:
+        return decl, values[0]
     for d in reversed(dims):
         values = ["{" + ", ".join(values[i : i + d]) + "}" for i in range(0, len(values), d)]
     return decl, values[0]
@@ -80,7 +87,10 @@ class Module:
         self.diagnostics = []
         self.structs = {}
         self.globals = set()
+        self.scalars = set()
+        self.constants = set()
         self.functions = []
+        self.pieces = {}
         ops = top.regions[0][0].ops
         names = set()
         for op in ops:
@@ -94,7 +104,12 @@ class Module:
             name = op.prop("sym_name")
             private = op.prop("sym_visibility") == "private"
             if op.name == "memref.global":
-                decl, init = _array(op, name)
+                scalar = options.scalarize and re.fullmatch(
+                    r"memref<1x(i[0-9]+|index)>", op.prop("type")
+                )
+                if scalar:
+                    self.scalars.add(name)
+                decl, init = _array(op, name, scalar)
                 if init is None:
                     if private:
                         raise ValueError(f"missing private initializer for {name}")
@@ -106,6 +121,8 @@ class Module:
                     if not private:
                         self.header.append("extern " + decl + ";")
                 self.globals.add(name)
+                if op.prop("constant") is not None:
+                    self.constants.add(name)
             else:
                 args, results = map(ir.type_list, op.prop("function_type").split("->"))
                 ret = self.return_type(tuple(results))
@@ -115,6 +132,19 @@ class Module:
                 self.declare(f"{ret} {name}({params})", static)
                 if body:
                     self.functions.append((op, ret))
+
+        self.pure = {
+            op.prop("sym_name")
+            for op, _ in self.functions
+            if op.prop("sym_visibility") == "private"
+            and len(op.regions[0]) == 1
+            and all(
+                inst.name.startswith("arith.")
+                or inst.name in ("memref.load", "func.return")
+                or (inst.name == "memref.get_global" and inst.prop("name")[1:] in self.constants)
+                for inst in op.regions[0][0].ops
+            )
+        }
 
     def declare(self, decl, private):
         self.lines.append(("static " if private else "") + decl + ";")
@@ -140,12 +170,23 @@ class Module:
 
     def result(self):
         for op, ret in self.functions:
-            Function(self, op, ret).emit()
+            units = list(partition(self, op, ret))
+            calls = Counter(
+                inst.prop("callee")[1:]
+                for part, _ in units
+                for block in part.regions[0]
+                for inst in block.ops
+                if inst.name == "func.call"
+            )
+            for part, result in units:
+                once = part is not op and calls[part.prop("sym_name")] == 1
+                Function(self, part, result).emit(inline_hint=once)
         return Result(
             "\n".join(self.lines) + "\n",
             "\n".join(self.header) + "\n",
             self.source_map,
             tuple(self.diagnostics),
+            self.pieces,
         )
 
 

@@ -53,3 +53,12 @@ presentation. Input types, control flow and effects come from MLIR alone.
 
 The module must be trusted. This package invokes a native compiler and
 generates code that can invoke declared external functions.
+
+Structured output can factor shared regions into private C functions.
+`Result.pieces` maps each affected input function to the names of its
+generated helpers. Pass `Options(outline=False)` to keep each input
+function together. The source map covers all emitted helpers.
+
+`Options(scalarize=True)` declares rank-one globals with one element as
+scalars. This changes their C ABI. Use the same setting for all translation
+units that declare or define the same globals. Other arrays keep their shape.

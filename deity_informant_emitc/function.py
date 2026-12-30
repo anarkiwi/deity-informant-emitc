@@ -2,23 +2,11 @@
 
 from collections import defaultdict
 
-from .arithmetic import ctype, expression
+from .arithmetic import ctype, expression, sign_test
 from .control import schedule
-
-
-def _inline(op, v, users):
-    if not op.name.startswith("arith.") or len(users) != 1 or users[0].parent is not op.parent:
-        return False
-    user = users[0]
-    if user.succs:
-        return user.name != "cf.br" and user.args[0] == v
-    return user.name not in (
-        "arith.minui",
-        "arith.maxui",
-        "arith.minsi",
-        "arith.maxsi",
-        "arith.shrsi",
-    )
+from .tails import common_arms
+from .induction import counted
+from .lifetime import coalesce, constant_arguments, expanded, expressions, forwarded, guarded
 
 
 class Function:
@@ -28,24 +16,55 @@ class Function:
         self.ret = ret
         self.blocks = op.regions[0]
         self.by_name = {b.name: b for b in self.blocks}
+        self.shared, defaults = common_arms(self.by_name) if module.options.structured else ({}, ())
+        self.blocks = list(self.by_name.values())
         self.labels = {b.name: f"block{i}" for i, b in enumerate(self.blocks)}
         self.locals = {}
+        self.serial = 0
         self.values = {}
         self.origins = {}
         self.uses = defaultdict(list)
-        self.inline = set()
         self.local_defs = set()
+        self.zeros = set()
+        self.constants = {}
+        self.shifts = {}
         self.name = op.prop("sym_name")
         self.params = []
         for b in self.blocks:
             for inst in b.ops:
                 for v in inst.args:
                     self.uses[v].append(inst)
+        self.forwarded = forwarded(self.blocks, self.uses) if module.options.inline else {}
+        self.inline = (
+            expressions(self.blocks, self.uses, self.forwarded, module)
+            if module.options.inline
+            else set()
+        )
+        operands = expanded(self.blocks, self.inline, self.forwarded)
+        self.operands = operands
+        self.promoted = set()
+        self.literals = (
+            constant_arguments(self.blocks, self.by_name) if module.options.inline else {}
+        )
+        for value in defaults:
+            self.literals.pop(value, None)
+        owners = {v: b for b in self.blocks for op in b.ops for v in op.res}
+        self.crossing = {
+            a
+            for b in self.blocks
+            for op in b.ops
+            for arg in op.args
+            for a in operands.get(arg, (arg,))
+            if owners.get(a) is not b
+        }
         for b in self.blocks:
             for i, (v, t) in enumerate(b.args):
                 if b is self.blocks[0]:
                     name = f"{module.prefix}arg{i}"
                     self.params.append(f"{ctype(t)} {name}")
+                elif v in self.literals:
+                    name = expression(self.literals[v], [])
+                    self.origins[v] = (self.literals[v].where,)
                 elif self.uses[v]:
                     name = self.temp(ctype(t))
                 else:
@@ -53,17 +72,43 @@ class Function:
                 self.values[v] = name
             for inst in b.ops[:-1]:
                 self.bind(inst)
+        self.guardable = guarded(self.blocks, self.inline | self.forwarded.keys(), self.uses)
+        if module.options.inline:
+            reserved = {
+                first.res[0] for first, last, _ in self.guardable.values() if first is not last
+            }
+            reserved.update(
+                inst.args[0]
+                for b in self.blocks
+                for inst in b.ops
+                if inst.name == "arith.addi" and inst.res[0] in self.inline
+                for user in self.uses[inst.res[0]]
+                for name in user.succs
+                if any(v == inst.args[0] for v, _ in self.by_name[name].args)
+            )
+            aliases = coalesce(self, reserved)
+            for v, name in self.values.items():
+                self.values[v] = aliases.get(name, name)
+            for name, group in aliases.items():
+                self.local_defs.discard(group)
+                del self.locals[name]
+
         self.lines = []
         self.used_labels = set()
+        self.conditional = {}
+        self.saved = None
 
     def temp(self, typ):
-        name = f"{self.module.prefix}v{len(self.locals)}"
+        name = f"{self.module.prefix}v{self.serial}"
+        self.serial += 1
         self.locals[name] = typ
         return name
 
     def definition(self, op, typ):
         name = self.temp(typ)
-        if all(user.parent is op.parent for v in op.res for user in self.uses[v]):
+        if not self.crossing.intersection(op.res) and all(
+            user.parent is op.parent for v in op.res for user in self.uses[v]
+        ):
             self.local_defs.add(name)
         return name
 
@@ -81,17 +126,23 @@ class Function:
             return
         for v, typ in zip(op.res, op.types[1], strict=True):
             ctype(typ)
-            users = self.uses[v]
             if op.name in ("arith.constant", "ub.poison"):
                 if op.name == "ub.poison":
                     self.module.diagnostics.append(f"{self.name}: refined {typ} poison to zero")
                     self.values[v] = f"(({ctype(typ)})0)"
                 else:
                     self.values[v] = expression(op, [])
+                    if self.module.options.structured:
+                        self.constants[v] = op.int_prop("value")
+                    if typ == "index" and 0 <= op.int_prop("value") <= 65535:
+                        if not op.int_prop("value"):
+                            self.zeros.add(v)
+                        if all(u.name.startswith("memref.") for u in self.uses[v]):
+                            self.values[v] = str(op.int_prop("value"))
                 self.origins[v] = (op.where,)
-            elif self.module.options.inline and _inline(op, v, users):
-                self.inline.add(v)
-            else:
+            elif v in self.forwarded:
+                self.origins[v] = (op.where,)
+            elif v not in self.inline:
                 self.values[v] = self.definition(op, ctype(typ))
 
     def line(self, depth, text, op=None, origins=()):
@@ -102,13 +153,75 @@ class Function:
     def locations(self, op):
         return tuple(dict.fromkeys(loc for v in op.args for loc in self.origins.get(v, ())))
 
+    def converted(self, op):
+        """Can the enclosing C assignment, parameter or return perform this conversion?"""
+        v = op.res[0]
+        if v not in self.inline:
+            return True
+        if len(self.uses[v]) != 1:
+            return all(u.name == "func.call" for u in self.uses[v])
+        user = self.uses[v][0]
+        if user.succs:
+            return user.name == "cf.br" or user.args[0] != v
+        if op.name in (
+            "arith.addi",
+            "arith.subi",
+            "arith.muli",
+            "arith.shli",
+            "arith.shrui",
+        ) and user.name in ("arith.addi", "arith.subi", "arith.muli", "arith.shli", "arith.andi"):
+            if user.name == "arith.shli" and user.args[1] == v:
+                return False
+            if user.name == "arith.andi" and op.types[1][0] != "index":
+                mask = self.values.get(user.args[1 if user.args[0] == v else 0], "")
+                if mask.rstrip("ul").isdecimal():
+                    return True
+            if user.name in ("arith.addi", "arith.subi", "arith.muli", "arith.shli") and op.types[
+                1
+            ][0] not in ("i1", "i8"):
+                return True
+        if user.name == "memref.store" and user.args[0] == v:
+            return True
+        if op.name == "arith.index_castui" and op.types[0][0] in ("i1", "i8", "i16"):
+            return user.name.startswith("memref.")
+        return user.name in ("func.return", "func.call")
+
     def statement(self, d, op):
         if op.name in ("arith.constant", "ub.poison", "memref.get_global"):
             return
+        if op.res and op.res[0] in self.forwarded:
+            v = op.res[0]
+            self.values[v] = self.values[op.args[0]]
+            self.origins[v] = (*self.locations(op), op.where)
+            return
         args = [self.values[a] for a in op.args]
-        origins = self.locations(op)
+        origins = (*self.locations(op), *self.shared.get(op, ()))
         if op.name.startswith("arith."):
-            rhs = expression(op, args)
+            converted = self.converted(op)
+            promoted = [arg in self.promoted for arg in op.args]
+            if (
+                op.name in ("arith.andi", "arith.ori", "arith.xori")
+                and op.types[1][0] == "i16"
+                and op.res[0] in self.inline
+                and any(a.endswith("u") and a[:-1].isdecimal() for a in args)
+            ):
+                self.promoted.add(op.res[0])
+            rhs = expression(op, args, converted=converted, promoted=promoted)
+            if (
+                op.name == "arith.shli"
+                and op.res[0] in self.inline
+                and op.args[1] in self.constants
+            ):
+                self.shifts[op.res[0]] = args[0], self.constants[op.args[1]]
+            elif op.name == "arith.cmpi":
+                rhs = sign_test(op, self.values, self.constants, self.shifts) or rhs
+            if (
+                converted
+                and op.types[1][0] == "i16"
+                and op.name in ("arith.addi", "arith.subi", "arith.muli", "arith.shli")
+                and op.res[0] in self.inline
+            ):
+                self.promoted.add(op.res[0])
         elif op.name == "func.call":
             rhs = f"{op.prop('callee')[1:]}({', '.join(args)})"
         elif op.name in ("memref.load", "memref.store"):
@@ -116,11 +229,31 @@ class Function:
             array, *indices = args[int(store) :]
             if array not in self.module.globals:
                 raise ValueError("expected a global memory reference")
-            rhs = array + "".join(f"[{idx}]" for idx in indices)
+            if array in self.module.scalars:
+                rhs = array if op.args[-1] in self.zeros else f"(&{array})[{indices[0]}]"
+            else:
+                rhs = array + "".join(f"[{idx}]" for idx in indices)
             if store:
                 rhs = f"{rhs} = {args[0]}"
         else:
             raise ValueError(f"unsupported operation {op.name}")
+        if op in self.conditional:
+            first, last, test = self.conditional[op]
+            value = first.res[0]
+            if op is first:
+                self.saved = self.values[value]
+                if first is last:
+                    rhs = f"{self.saved} = {rhs}"
+                else:
+                    self.local_defs.add(self.saved)
+                self.values[value] = f"({rhs})"
+            elif op is last:
+                self.values[value] = f"({rhs})"
+            else:
+                self.values[value] = self.saved
+            if op is not test:
+                self.origins[value] = (*origins, op.where)
+                return
         if op.res:
             first = op.res[0]
             if first in self.inline:
@@ -136,21 +269,27 @@ class Function:
                 rhs = f"(void)({rhs})"
         self.line(d, rhs + ";", op, origins)
 
-    def copies(self, d, target, indices, op):
-        """Schedule sinks first, preserving a cycle's first overwritten source."""
+    def transfers(self, target, indices, op):
+        """The parallel assignment left after storage coalescing."""
         copies = {}
         for (v, _), index in zip(self.by_name[target].args, indices, strict=True):
-            if not self.uses[v]:
+            if not self.uses[v] or v in self.literals:
                 continue
-            dst, src = self.values[v], self.values[op.args[index]]
+            dst, src = self.values[v], self.values.get(op.args[index])
             if src != dst:
                 copies[dst] = src
+        return copies
+
+    def copies(self, d, target, indices, op):
+        """Schedule sinks first, preserving a cycle's first overwritten source."""
+        copies = self.transfers(target, indices, op)
         while copies:
             sources = set(copies.values())
             ready = [v for v in copies if v not in sources]
             if not ready:
                 dst = next(iter(copies))
-                tmp = self.temp(self.locals[dst])
+                typ = next(t for v, t in self.by_name[target].args if self.values.get(v) == dst)
+                tmp = self.temp(ctype(typ))
                 self.line(d, f"{tmp} = {dst};", op)
                 copies = {k: tmp if v == dst else v for k, v in copies.items()}
                 continue
@@ -158,6 +297,12 @@ class Function:
                 self.line(d, f"{dst} = {copies.pop(dst)};", op, self.locations(op))
 
     def action(self, d, kind, value, op):
+        if kind == "line" and value in ("do {", "for (;;) {"):
+            self.line(d, value, op)
+            return
+        if kind == "induction":
+            self.line(d, value[0], origins=value[1])
+            return
         if kind == "block":
             self.lines.append((None, value.name))
             for inst in value.ops[:-1]:
@@ -169,26 +314,83 @@ class Function:
         if kind == "goto":
             self.used_labels.add(value)
             value = f"goto {self.labels[value]};"
+        elif kind == "post":
+            cond = self.values[op.args[0]]
+            if value:
+                cond = f"!({cond})"
+            value = f"}} while ({cond});"
+        elif kind == "discard" and not value:
+            value = f"(void)({self.values[op.args[0]]});"
         elif kind == "return":
             args = [self.values[v] for v in op.args]
             if len(args) > 1:
                 value = f"return ({self.ret}){{{', '.join(args)}}};"
             else:
                 value = f"return {args[0]};" if args else "return;"
-        elif kind in ("if", "switch", "unless"):
+        elif kind in ("if", "unless", "discard") and value:
+            parts = []
+            origins = []
+            previous = None
+            for block, positive, conjunction in value:
+                branch = block.ops[-1]
+                test = self.values[branch.args[0]]
+                negate = kind == "unless"
+                if conjunction is not None:
+                    if previous is not None and previous != conjunction:
+                        parts = ["(" + "".join(parts) + ")"]
+                    previous = conjunction
+                    parts.append(" && " if conjunction != negate else " || ")
+                parts.append(f"!({test})" if positive == negate else f"({test})")
+                origins.extend((*self.locations(branch), branch.where))
+            condition = "".join(parts)
+            if kind == "discard":
+                self.line(d, f"(void)({condition});", origins=tuple(dict.fromkeys(origins)))
+                return
+            if any(block in self.guardable for block, *_ in value[1:]):
+                variable = self.temp("bool")
+                self.local_defs.add(variable)
+                self.line(
+                    d, f"bool {variable} = {condition};", origins=tuple(dict.fromkeys(origins))
+                )
+                condition = variable
+            self.line(d, f"if ({condition}) {{", origins=tuple(dict.fromkeys(origins)))
+            return
+        elif kind in ("if", "switch", "unless", "else_if", "else_unless"):
+            chained = kind.startswith("else_")
+            kind = kind.removeprefix("else_")
             arg = self.values[op.args[0]]
-            if op.args[0] not in self.inline:
-                arg = f"({arg})"
+            arg = f"({arg})"
             value = f"if (!{arg}) {{" if kind == "unless" else f"{kind} {arg} {{"
-        elif kind == "case":
+            if chained:
+                value = "} else " + value
+        elif kind in ("case", "case_label"):
             value = "default:" if value is None else f"case {value%(1<<int(op.types[0][0][1:]))}u:"
-            value += " {"
+            if kind == "case":
+                value += " {"
         self.line(d, value, op, self.locations(op) if op else ())
 
-    def emit(self):
-        for action in schedule(self.blocks, self.module.options.structured):
+    def emit(self, *, inline_hint=False):
+        actions = schedule(
+            self.blocks,
+            self.module.options.structured,
+            copied=self.transfers,
+            inline=self.inline | self.forwarded.keys(),
+            guardable=self.guardable,
+        )
+        actions = list(actions)
+        fallthrough = actions.pop()[2] if actions and actions[-1][1] == "implicit_return" else ()
+        actions = list(counted(actions, self))
+        for _, kind, terms, _ in actions:
+            if kind in ("if", "unless", "discard") and terms:
+                for block, *_ in terms[1:]:
+                    if group := self.guardable.get(block):
+                        self.conditional.update(dict.fromkeys(group, group))
+                        self.local_defs.discard(self.values[group[0].res[0]])
+        for action in actions:
             self.action(*action)
         static = "static " if self.op.prop("sym_visibility") == "private" else ""
+        if inline_hint:
+            static = "static inline "
         args = ", ".join(self.params) or "void"
         write = self.module.write
         write("")
@@ -204,4 +406,4 @@ class Function:
                 write(text, locations)
             elif locations in self.used_labels:
                 write(self.labels[locations] + ": ;")
-        write("}")
+        write("}", fallthrough)
