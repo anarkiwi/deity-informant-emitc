@@ -1,0 +1,153 @@
+"""C declarations, data definitions and module-level emission."""
+
+import re
+from dataclasses import dataclass
+from math import prod
+
+from . import ir
+from .arithmetic import ctype
+from .function import Function
+
+_HEADERS = "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <limits.h>\n"
+_KEYWORDS = frozenset("""
+auto break case char const continue default do double else enum extern float for goto if
+inline int long register restrict return short signed sizeof static struct switch typedef
+union unsigned void volatile while _Bool _Complex _Imaginary bool true false size_t NULL
+""".split())
+
+
+@dataclass(frozen=True, slots=True)
+class Options:
+    """Control C layout. Explicit labels remain available for checking structured emission."""
+
+    structured: bool = True
+    inline: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class Result:
+    source: str
+    header: str
+    source_map: dict[int, tuple[str, ...]]
+    diagnostics: tuple[str, ...]
+
+
+def _symbol(op):
+    name = op.prop("sym_name")
+    if (
+        not re.fullmatch("[A-Za-z][A-Za-z_0-9]*", name)
+        or name in _KEYWORDS
+        or re.fullmatch(r"u?int(?:_fast|_least)?(?:8|16|32|64|ptr|max)_t|U?INT\w+|SIZE_MAX", name)
+    ):
+        raise ValueError(f"unsupported C symbol {name!r}")
+    return name
+
+
+def _array(op, name):
+    typ = op.prop("type")
+    match = re.fullmatch(r"memref<((?:[1-9][0-9]*x)+)(i[0-9]+|index)>", typ)
+    if not match:
+        raise ValueError(f"expected dense static memref, got {typ}")
+    shape, element = match.groups()
+    dims = list(map(int, shape[:-1].split("x")))
+    decl = ctype(element) + " " + name + "".join(f"[{d}]" for d in dims)
+    if op.prop("constant") is not None:
+        decl = "const " + decl
+    value = op.prop("initial_value")
+    if value is None:
+        return decl, None
+    if not value.startswith("dense<"):
+        raise ValueError(f"unsupported initializer for {name}")
+    vals = op.ints("initial_value")
+    if len(vals) != prod(dims):
+        raise ValueError(f"invalid element count for {name}")
+    if not any(vals):
+        return decl, "{0}"
+    width = None if element == "index" else int(element[1:])
+    values = [str(v % (1 << width) if width else v) + ("ULL" if width == 64 else "") for v in vals]
+    for d in reversed(dims):
+        values = ["{" + ", ".join(values[i : i + d]) + "}" for i in range(0, len(values), d)]
+    return decl, values[0]
+
+
+class Module:
+    def __init__(self, top, options):
+        self.options = options
+        self.lines = [_HEADERS]
+        self.header = [_HEADERS]
+        self.source_map = {}
+        self.diagnostics = []
+        self.structs = {}
+        self.globals = set()
+        self.functions = []
+        ops = top.regions[0][0].ops
+        names = set()
+        for op in ops:
+            if op.name not in ("func.func", "memref.global"):
+                raise ValueError(f"unsupported top-level operation {op.name}")
+            names.add(_symbol(op))
+        self.prefix = "mlir_"
+        while any(n.startswith(self.prefix) for n in names):
+            self.prefix += "_"
+        for op in ops:
+            name = op.prop("sym_name")
+            private = op.prop("sym_visibility") == "private"
+            if op.name == "memref.global":
+                decl, init = _array(op, name)
+                if init is None:
+                    if private:
+                        raise ValueError(f"missing private initializer for {name}")
+                    self.declare("extern " + decl, False)
+                else:
+                    self.write(
+                        ("static " if private else "") + decl + " = " + init + ";", (op.where,)
+                    )
+                    if not private:
+                        self.header.append("extern " + decl + ";")
+                self.globals.add(name)
+            else:
+                args, results = map(ir.type_list, op.prop("function_type").split("->"))
+                ret = self.return_type(tuple(results))
+                body = op.regions[0]
+                static = private and bool(body)
+                params = ", ".join(map(ctype, args)) or "void"
+                self.declare(f"{ret} {name}({params})", static)
+                if body:
+                    self.functions.append((op, ret))
+
+    def declare(self, decl, private):
+        self.lines.append(("static " if private else "") + decl + ";")
+        if not private:
+            self.header.append(decl + ";")
+
+    def return_type(self, types):
+        if not types:
+            return "void"
+        if len(types) == 1:
+            return ctype(types[0])
+        if types not in self.structs:
+            tag = "struct " + self.prefix + "result_" + "_".join(types)
+            fields = " ".join(f"{ctype(t)} field{i};" for i, t in enumerate(types))
+            self.declare(f"{tag} {{ {fields} }}", False)
+            self.structs[types] = tag
+        return self.structs[types]
+
+    def write(self, line, locations=()):
+        self.lines.append(line)
+        if locations:
+            self.source_map[len(self.lines) + _HEADERS.count("\n")] = locations
+
+    def result(self):
+        for op, ret in self.functions:
+            Function(self, op, ret).emit()
+        return Result(
+            "\n".join(self.lines) + "\n",
+            "\n".join(self.header) + "\n",
+            self.source_map,
+            tuple(self.diagnostics),
+        )
+
+
+def emit(module: str, *, options: Options = Options()) -> Result:
+    """Verify a standard MLIR module and return its C99 implementation and declarations."""
+    return Module(ir.parse(module), options).result()
