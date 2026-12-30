@@ -91,6 +91,8 @@ def expressions(blocks, uses, aliases, module):
             if not op.res or op.name == "arith.constant":
                 continue
             load = op.name == "memref.load"
+            if load and module.options.preserve_loads:
+                continue
             if op.name == "func.call" and len(op.res) == 1:
                 value = op.res[0]
                 users = uses[value]
@@ -155,7 +157,7 @@ def expressions(blocks, uses, aliases, module):
                 continue
             inline.add(value)
             at[op] = last
-    if module.scalars:
+    if module.scalars and not module.options.preserve_loads:
         _scalar_reads(blocks, uses, inline, aliases, (names, module))
     return inline
 

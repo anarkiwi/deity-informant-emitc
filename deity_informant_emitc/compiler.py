@@ -28,6 +28,7 @@ class Options:
     outline: bool = True
     group_state: bool = False
     imported_data: bool = False
+    preserve_loads: bool = False
 
 
 @dataclass(frozen=True, slots=True)
