@@ -1,6 +1,6 @@
 """Read verified flat control-flow MLIR through the stock generic printer."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from math import prod
 import re
@@ -139,6 +139,37 @@ class Op:
                 at += k
             return out
         return []
+
+    def redirect(self, target, make):
+        """Return a branch with each edge to target replaced by make(branch, arguments)."""
+        if target not in self.succs:
+            return self
+        sizes, successors = [], []
+        keep = [] if self.name == "cf.br" else [0]
+        for dst, indices, _ in self.edges():
+            if dst == target:
+                dst = make(self, tuple(self.args[i] for i in indices))
+                indices = []
+            successors.append(dst)
+            keep.extend(indices)
+            sizes.append(len(indices))
+        props = self.props
+        if len(keep) != len(self.args) and self.name != "cf.br":
+            fields = self.properties.copy()
+            fields["operandSegmentSizes"] = f"array<i32: 1, {sizes[0]}, {sum(sizes[1:])}>"
+            if self.name == "cf.switch":
+                segments = ", ".join(map(str, sizes[1:]))
+                fields["case_operand_segments"] = (
+                    f"array<i32: {segments}>" if segments else "array<i32>"
+                )
+            props = ", ".join(f"{key} = {value}" for key, value in fields.items())
+        return replace(
+            self,
+            succs=successors,
+            props=props,
+            args=[self.args[i] for i in keep],
+            types=([self.types[0][i] for i in keep], []),
+        )
 
 
 _FUNCTION = {"arg_attrs", "res_attrs", "no_inline"}
