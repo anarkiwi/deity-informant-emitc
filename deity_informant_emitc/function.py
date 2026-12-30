@@ -328,6 +328,24 @@ class Function:
         if kind == "copy":
             self.copies(d, *value, op)
             return
+        if kind == "select":
+            origins = list(self.locations(op))
+            choices = []
+            dst, *edges = value
+            args = self.by_name[edges[0].value[0]].args
+            typ = next(ctype(t) for v, t in args if self.values.get(v) == dst)
+            for edge in edges:
+                src = self.transfers(*edge.value, edge.op).get(dst, dst)
+                choices.append(f"({typ})({src})")
+                origins.extend((*self.locations(edge.op), edge.op.where))
+            condition = self.values[op.args[0]]
+            self.line(
+                d,
+                f"{dst} = ({condition}) ? ({choices[0]}) : ({choices[1]});",
+                op,
+                tuple(dict.fromkeys(origins)),
+            )
+            return
         if kind == "goto":
             self.used_labels.add(value)
             value = f"goto {self.labels[value]};"
@@ -412,9 +430,12 @@ class Function:
         write = self.module.write
         write("")
         write(f"{static}{self.ret} {self.name}({args}) {{", (self.op.where,))
+        declarations = defaultdict(list)
         for var, typ in self.locals.items():
             if var not in self.local_defs:
-                write(f"    {typ} {var};")
+                declarations[typ].append(var)
+        for typ, variables in declarations.items():
+            write(f"    {typ} {', '.join(variables)};")
         for v, _ in self.blocks[0].args:
             if not self.uses[v]:
                 write(f"    (void){self.values[v]};")

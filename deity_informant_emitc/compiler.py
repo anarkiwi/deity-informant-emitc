@@ -27,6 +27,7 @@ class Options:
     scalarize: bool = False
     outline: bool = True
     group_state: bool = False
+    imported_data: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +103,7 @@ class Module:
         self.prefix = "mlir_"
         while any(n.startswith(self.prefix) for n in names):
             self.prefix += "_"
+        referenced = set()
         for op in ops:
             name = op.prop("sym_name")
             private = op.prop("sym_visibility") == "private"
@@ -118,7 +120,8 @@ class Module:
                 elif init is None:
                     if private:
                         raise ValueError(f"missing private initializer for {name}")
-                    self.declare("extern " + decl, False)
+                    if not options.imported_data:
+                        self.declare("extern " + decl, False)
                 else:
                     self.write(
                         ("static " if private else "") + decl + " = " + init + ";", (op.where,)
@@ -134,7 +137,18 @@ class Module:
                 body = op.regions[0]
                 static = private and bool(body)
                 params = ", ".join(map(ctype, args)) or "void"
-                self.declare(f"{ret} {name}({params})", static)
+                signature = f"{ret} {name}({params})"
+                referenced.update(
+                    inst.prop("callee")[1:]
+                    for b in body
+                    for inst in b.ops
+                    if inst.name == "func.call"
+                )
+                if body and name not in referenced and options.imported_data:
+                    if not static:
+                        self.header.append(signature + ";")
+                else:
+                    self.declare(signature, static)
                 if body:
                     self.functions.append((op, ret))
 
@@ -161,6 +175,8 @@ class Module:
         initialized = {init is not None for _, init, _ in self.members.values()}
         if len(initialized) != 1:
             raise ValueError("grouped state must be declared or defined as a whole")
+        if self.options.imported_data and False in initialized:
+            return
         fields = [f"#ifndef {guard}", f"#define {guard}", "struct mlir_state {"]
         fields.extend(f"    {decl};" for decl, _, _ in self.members.values())
         fields.extend(("};", "#endif"))

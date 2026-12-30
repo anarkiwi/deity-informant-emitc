@@ -530,3 +530,43 @@ def test_grouped_state_linkage(tmp_path):
 def test_invalid_grouped_linkage(program):
     with pytest.raises(ValueError, match="grouped state"):
         emit(program, options=Options(group_state=True))
+
+
+def test_imported_data(tmp_path):
+    external = """
+        memref.global @pos : memref<1xi8>
+        memref.global constant @input : memref<2xi8>
+    """
+    opts = Options(group_state=True, scalarize=True, imported_data=True)
+    data = emit(
+        """
+        memref.global @pos : memref<1xi8> = dense<1>
+        memref.global constant @input : memref<2xi8> = dense<[8, 9]>
+        """,
+        options=opts,
+    )
+    code = emit(
+        external + """
+        func.func @read() -> i8 {
+            %a = func.call @load() : () -> i8
+            return %a : i8
+        }
+        func.func private @load() -> i8 {
+            %a = memref.get_global @pos : memref<1xi8>
+            %b = memref.get_global @input : memref<2xi8>
+            %z = arith.constant 0 : index
+            %i = memref.load %a[%z] : memref<1xi8>
+            %j = arith.index_castui %i : i8 to index
+            %r = memref.load %b[%j] : memref<2xi8>
+            return %r : i8
+        }
+        """,
+        options=opts,
+    )
+    assert "extern " not in code.source
+    assert "struct mlir_state" not in code.source
+    assert "uint8_t read(void);" in code.header
+    src = tmp_path / "one.c"
+    src.write_text(data.source + code.source + "int main(void) { return read() != 9; }")
+    subprocess.run(["gcc", "-std=c99", "-Werror", str(src), "-o", "one"], cwd=tmp_path, check=True)
+    subprocess.run(["./one"], cwd=tmp_path, check=True, timeout=5)

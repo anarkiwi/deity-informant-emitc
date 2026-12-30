@@ -481,6 +481,32 @@ def _forget_wrapped(jumps, begin):
             refs.pop()
 
 
+def _guard_suffix(out, begin, jump):
+    """Move the remaining statements into the arm bypassed by a single forward jump."""
+    guard = out[begin]
+    if guard.kind not in ("if", "unless"):
+        return False
+    yes, no = guard.children
+    if not yes or yes[-1] is not jump or (not no and begin + 1 == len(out)):
+        return False
+    yes.pop()
+    no.extend(out[begin + 1 :])
+    del out[begin + 1 :]
+    if not yes:
+        guard.kind = "unless" if guard.kind == "if" else "if"
+        guard.children = [no, yes]
+    return True
+
+
+def _wrap_exits(out, local, jumps):
+    begin, first = local[0]
+    if len(local) != 1 or not _guard_suffix(out, begin, first):
+        for _, jump in local:
+            jump.kind = "break"
+        out[begin:] = [_Region("once", first.op, children=[out[begin:]])]
+    _forget_wrapped(jumps, begin)
+
+
 def _early_exits(root):
     """Use a single-pass block for forward exits without intercepting outer jumps."""
     exits = {}
@@ -494,11 +520,7 @@ def _early_exits(root):
                 reached = jumps.pop(stmt.value, [])
                 local = [(i, j) for i, j in reached if i >= floor]
                 if local:
-                    begin = local[0][0]
-                    for _, jump in local:
-                        jump.kind = "break"
-                    out[begin:] = [_Region("once", local[0][1].op, children=[out[begin:]])]
-                    _forget_wrapped(jumps, begin)
+                    _wrap_exits(out, local, jumps)
             if stmt.kind in ("continue", "break"):
                 continues |= stmt.kind == "continue"
                 floor = len(out) + 1
@@ -527,14 +549,29 @@ def _early_exits(root):
         )
 
 
-def _else_if(arm, inline, targets):
-    if not arm or arm[-1].kind not in ("if", "unless") or arm[-1].value:
-        return False
+def _expression_prefix(arm, inline, targets):
     return all(
         (s.kind == "label" and s.value not in targets)
         or (s.kind == "block" and _expression_block(s.value, inline))
         for s in arm[:-1]
     )
+
+
+def _select(arms, copied, inline, targets):
+    """Identify single assignments to the same slot on both paths to a join."""
+    if copied is None:
+        return False
+    destinations = []
+    for arm in arms:
+        if not arm or arm[-1].kind != "copy":
+            return False
+        if not _expression_prefix(arm, inline, targets):
+            return False
+        assignments = copied(*arm[-1].value, arm[-1].op)
+        if len(assignments) != 1:
+            return False
+        destinations.append(next(iter(assignments)))
+    return destinations[0] if destinations[0] == destinations[1] else None
 
 
 def schedule(blocks, structured, *, copied=None, inline=(), guardable=()):
@@ -591,11 +628,27 @@ def schedule(blocks, structured, *, copied=None, inline=(), guardable=()):
             yes, no = seq.children
             if not yes:
                 continue
+            if (
+                structured
+                and not value
+                and kind in ("if", "unless")
+                and (slot := _select(seq.children, copied, inline, targets))
+            ):
+                left, right = (yes, no) if kind == "if" else (no, yes)
+                pending.append((depth, "select", (slot, left[-1], right[-1]), op))
+                pending.append((depth, right[:-1]))
+                pending.append((depth, left[:-1]))
+                continue
             yield depth, kind, value, op
             if no and _ends(yes):
                 pending.append((depth, no))
                 no = []
-            if _else_if(no, inline, targets):
+            if (
+                no
+                and no[-1].kind in ("if", "unless")
+                and not no[-1].value
+                and _expression_prefix(no, inline, targets)
+            ):
                 no[-1].kind = "else_" + no[-1].kind
                 pending.append((depth, no))
                 pending.append((depth + 1, yes))
