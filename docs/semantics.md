@@ -62,3 +62,11 @@ function together. The source map covers all emitted helpers.
 `Options(scalarize=True)` declares rank-one globals with one element as
 scalars. This changes their C ABI. Use the same setting for all translation
 units that declare or define the same globals. Other arrays keep their shape.
+
+`Options(group_state=True)` puts public writable globals in one
+`struct mlir_state mlir_state`. Each original name becomes a member.
+Every unit must give the complete list in the same order and use the same
+scalarization setting. One unit defines the complete state and all other
+units declare it. Private globals and constants retain their own linkage.
+The identifiers `mlir_state` and `MLIR_STATE_MEMBERS_DEFINED` are reserved
+in this mode.

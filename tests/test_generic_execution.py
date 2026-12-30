@@ -456,3 +456,77 @@ def test_scalar_constant_wraps_in_narrow_destination(tmp_path):
         "int main(void) { assert(scale() == 240); }",
         Options(scalarize=True),
     )
+
+
+def test_grouped_state_linkage(tmp_path):
+    options = Options(group_state=True, scalarize=True)
+    state = emit(
+        """
+        memref.global @pos : memref<1xi8> = dense<1>
+        memref.global @data : memref<2xi8> = dense<[7, 8]>
+    """,
+        options=options,
+    )
+    code = emit(
+        """
+        memref.global @pos : memref<1xi8>
+        memref.global @data : memref<2xi8>
+        memref.global constant @delta : memref<1xi8> = dense<2>
+        func.func @bump() {
+            %p = memref.get_global @pos : memref<1xi8>
+            %d = memref.get_global @data : memref<2xi8>
+            %c = memref.get_global @delta : memref<1xi8>
+            %z = arith.constant 0 : index
+            %a = memref.load %p[%z] : memref<1xi8>
+            %i = arith.index_castui %a : i8 to index
+            %v = memref.load %d[%i] : memref<2xi8>
+            %n = memref.load %c[%z] : memref<1xi8>
+            %r = arith.addi %v, %n : i8
+            memref.store %r, %d[%i] : memref<2xi8> loc("update")
+            return
+        }
+    """,
+        options=options,
+    )
+    assert "uint8_t data[2];" in code.source
+    assert "extern const uint8_t delta;" in code.header
+    assert any('"update"' in loc for loc in code.source_map.values())
+    (tmp_path / "state.c").write_text(state.source)
+    (tmp_path / "code.c").write_text(code.source)
+    (tmp_path / "main.c").write_text(state.header + code.header + """
+        int main(void) {
+            bump();
+            mlir_state.pos = 0;
+            bump();
+            return mlir_state.data[0] != 9 || mlir_state.data[1] != 10;
+        }
+    """)
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c99",
+            "-pedantic-errors",
+            "-Wall",
+            "-Werror",
+            "main.c",
+            "state.c",
+            "code.c",
+            "-o",
+            "test",
+        ],
+        check=True,
+        cwd=tmp_path,
+    )
+    subprocess.run(["./test"], cwd=tmp_path, check=True)
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "memref.global @mlir_state : memref<2xi8>",
+        "memref.global @a : memref<1xi8> = dense<1>\nmemref.global @b : memref<1xi8>",
+    ],
+)
+def test_invalid_grouped_linkage(program):
+    with pytest.raises(ValueError, match="grouped state"):
+        emit(program, options=Options(group_state=True))
