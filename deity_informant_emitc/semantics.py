@@ -7,6 +7,18 @@ import re
 from .expressions import Expr, constant
 
 
+@dataclass(slots=True)
+class Flow:
+    """Proven sources and destinations for interprocedural value naming."""
+
+    views: set[str] = field(default_factory=set)
+    storage: set[str] = field(default_factory=set)
+    outputs: dict[tuple[str, int, int], dict[int, str]] = field(default_factory=dict)
+    origins: set[str] = field(default_factory=set)
+    weak: set[tuple[str, int]] = field(default_factory=set)
+    joins: set[str] = field(default_factory=set)
+
+
 @dataclass(frozen=True, slots=True)
 class Semantics:
     """Optional storage, indexed constructor and call operand semantics."""
@@ -18,6 +30,7 @@ class Semantics:
     parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sinks: dict[tuple[str, int] | tuple[str, int, str], str] = field(default_factory=dict)
     values: dict[str, str] = field(default_factory=dict)
+    flow: Flow | None = None
 
 
 def _unique(stem, taken, suffixes):
@@ -80,20 +93,30 @@ def _call_roles(fn):
     return hints, explicit
 
 
-def _propagate(fn, hints):
-    """Only an edge copy transfers a role to an incoming alternative."""
-    incoming = defaultdict(list)
+def _spread(edges, labels):
+    """Each vertex changes at most twice, from absent to named to conflicting."""
+    pending = list(labels)
+    while pending:
+        key = pending.pop()
+        for target in edges.get(key, ()):
+            if _merge(labels, target, labels[key]):
+                pending.append(target)
+
+
+def _copies(fn):
     for block in fn.blocks:
         op = block.ops[-1]
         for target, indices, _ in op.edges():
             for (arg, _), i in zip(fn.by_name[target].args, indices, strict=True):
-                incoming[arg].append(op.args[i])
-    pending = list(hints)
-    while pending:
-        arg = pending.pop()
-        for v in incoming.get(arg, ()):
-            if _merge(hints, v, hints[arg]):
-                pending.append(v)
+                yield op.args[i], arg
+
+
+def _propagate(fn, hints):
+    """Only an edge copy transfers a role to an incoming alternative."""
+    incoming = defaultdict(list)
+    for source, target in _copies(fn):
+        incoming[target].append(source)
+    _spread(incoming, hints)
 
 
 def address_uses(blocks, semantics):
@@ -208,23 +231,29 @@ def updates(fn):
 _TAG = re.compile(r'^"((?:[^"\\]|\\.)+)"(?=\(|$)')
 
 
-def _value_names(fn):
-    """Only materialized single results with matching origins have fallback roles."""
-    labels = fn.module.semantics.values
-    fallback = {}
+def origin(fn, op, allowed=None):
+    """Return the common semantic role of a result shared by one or more sites."""
 
     def role(where):
-        match = _TAG.match(where)
-        return labels.get(match[1]) if match else None
+        if (match := _TAG.match(where)) and (allowed is None or match[1] in allowed):
+            return fn.module.semantics.values.get(match[1])
+        return None
 
-    if labels:
+    name = role(op.where)
+    if name and all(role(where) == name for where in fn.shared.get(op, ())):
+        return name
+    return None
+
+
+def _value_names(fn):
+    """Only materialized single results with matching origins have fallback roles."""
+    fallback = {}
+    if fn.module.semantics.values:
         for block in fn.blocks:
             for op in block.ops:
-                if len(op.res) != 1 or fn.values.get(op.res[0]) not in fn.locals:
-                    continue
-                name = role(op.where)
-                if name and all(role(where) == name for where in fn.shared.get(op, ())):
-                    fallback[op.res[0]] = name
+                if len(op.res) == 1 and fn.values.get(op.res[0]) in fn.locals:
+                    if name := origin(fn, op):
+                        fallback[op.res[0]] = name
     return fallback
 
 
@@ -269,7 +298,7 @@ def _storage_names(fn, hints, explicit, fallback):
             hints[key] = label
 
 
-def name_locals(fn, record_indices):
+def name_locals(fn, record_indices, roles=None):
     """Rename existing storage only when all its SSA occupants agree."""
     params = fn.module.semantics.parameters.get(fn.name)
     hints, explicit = _call_roles(fn)
@@ -281,6 +310,14 @@ def name_locals(fn, record_indices):
                 hints.setdefault(v, "record_index")
     fallback = _value_names(fn)
     _storage_names(fn, hints, explicit, fallback)
+    if roles:
+        hints.update(roles)
+        if params:
+            weak = fn.module.semantics.flow.weak
+            params = tuple(
+                (roles.get(v) or hint) if (fn.name, i) in weak else hint
+                for i, ((v, _), hint) in enumerate(zip(fn.blocks[0].args, params, strict=True))
+            )
     if not (hints or params or fallback):
         return
     args = [fn.values[v] for v, _ in fn.blocks[0].args]

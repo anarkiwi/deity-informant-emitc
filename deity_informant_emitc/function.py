@@ -106,7 +106,7 @@ class Function:
         self.addresses = semantics.address_uses(self.blocks, module.semantics)
         self.offsets = semantics.offsets(self)
         self.updates = semantics.updates(self) if self.inline else {}
-        semantics.name_locals(self, record_indices)
+        self.record_indices = record_indices
         self.lines = []
         self.used_labels = set()
         self.conditional = {}
