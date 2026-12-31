@@ -3,6 +3,7 @@
 import subprocess
 
 import pytest
+from test_generic_execution import execute
 
 from deity_informant_emitc.arithmetic import ctype, expression
 from deity_informant_emitc.ir import Op
@@ -148,3 +149,84 @@ def test_arity_and_unknown_type():
         expression(_op("addi", ["i8", "i8"], "i8"), ["x"])
     with pytest.raises(ValueError):
         ctype("f32")
+
+
+def test_nested_byte_expressions(tmp_path):
+    result = execute(
+        tmp_path,
+        """
+        func.func @mixed(%x: i8, %y: i8) -> i8 {
+            %zero = arith.constant 0 : i8
+            %step = arith.constant -7 : i8
+            %m = arith.constant 15 : i8
+            %q = arith.constant 3 : i8
+            %bias = arith.addi %step, %x : i8
+            %mask = arith.andi %bias, %m : i8
+            %nonneg = arith.cmpi sge, %y, %zero : i8
+            cf.cond_br %nonneg, ^positive, ^join
+        ^positive:
+            %lt = arith.cmpi ult, %x, %y : i8
+            cf.cond_br %lt, ^other, ^join
+        ^other:
+            %bits = arith.shrui %x, %q : i8
+            %or = arith.ori %bits, %mask : i8
+            return %or : i8
+        ^join:
+            %p = arith.subi %y, %q : i8
+            %r = arith.subi %x, %p : i8
+            return %r : i8
+        }
+        func.func @outside(%x: i8, %y: i8) -> i1 {
+            %m = arith.constant 15 : i8
+            %lo = arith.cmpi ult, %x, %y : i8
+            %hi = arith.cmpi ugt, %x, %m : i8
+            %test = arith.ori %lo, %hi : i1
+            %zero = arith.constant 0 : i8
+            %selected = arith.select %test, %m, %zero : i8
+            %nonzero = arith.cmpi ne, %selected, %zero : i8
+            cf.cond_br %nonzero, ^yes, ^no
+        ^yes:
+            %one = arith.constant true
+            return %one : i1
+        ^no:
+            %none = arith.constant false
+            return %none : i1
+        }
+        """,
+        """
+        int main(void) {
+            for (unsigned x = 0; x < 256; ++x)
+                for (unsigned y = 0; y < 256; ++y) {
+                    uint8_t expected = y < 128 && x < y
+                        ? (x >> 3) | ((x + 249) & 15) : x - y + 3;
+                    assert(mixed(x, y) == expected);
+                    assert(outside(x, y) == (x < y || x > 15));
+                }
+        }
+        """,
+    )
+    assert " & 0x80u)" in result.source and "!((" not in result.source
+    assert " - 7u) & 0x0fu" in result.source
+
+
+@pytest.mark.parametrize("bits", [8, 16])
+def test_guarded_shift(tmp_path, bits):
+    execute(
+        tmp_path,
+        f"""
+    func.func @shift(%x:i{bits}, %n:i{bits}) -> i{bits} {{
+        %width = arith.constant {bits} : i{bits}
+        %zero = arith.constant 0 : i{bits}
+        %ok = arith.cmpi ult, %n, %width : i{bits}
+        %v = arith.shrui %x, %n : i{bits}
+        %result = arith.select %ok, %v, %zero : i{bits}
+        return %result : i{bits}
+    }}
+    """,
+        f"""
+    int main(void) {{
+        for (unsigned i=0; i<=32; i++)
+            assert(shift(UINT{bits}_MAX, i) == (i < {bits} ? UINT{bits}_MAX >> i : 0));
+    }}
+    """,
+    )

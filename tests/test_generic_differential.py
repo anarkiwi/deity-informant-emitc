@@ -59,6 +59,23 @@ func.func @compute(%start:i32) -> i32 {
   return %r : i32
 }"""
 
+ARITHMETIC = """
+func.func @compute(%i:i32) -> i32 {
+    %x = arith.trunci %i : i32 to i16
+    %bias = arith.constant -3 : i16
+    %delta = arith.addi %x, %bias : i16
+    %high = arith.constant -32768 : i16
+    %wide = arith.ori %delta, %high : i16
+    %square = arith.muli %wide, %wide : i16
+    %shift = arith.shli %square, %x : i16
+    %flip = arith.cmpi ult, %delta, %x : i16
+    %pick = arith.select %flip, %shift, %delta : i16
+    %val = arith.shrsi %pick, %x : i16
+    %r = arith.extsi %val : i16 to i32
+    return %r : i32
+}
+"""
+
 DRIVER = """
 #include <stdio.h>
 #include <stdint.h>
@@ -76,7 +93,7 @@ def _run(args, text=None):
     ).stdout
 
 
-@pytest.mark.parametrize("program", [SORT, IRREDUCIBLE])
+@pytest.mark.parametrize("program", [SORT, IRREDUCIBLE, ARITHMETIC])
 def test_differential(tmp_path, program):
     lowered = _run(["mlir-opt", "--convert-to-llvm", "--reconcile-unrealized-casts"], program)
     llvm = _run(["mlir-translate", "--mlir-to-llvmir"], lowered)

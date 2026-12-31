@@ -1,6 +1,6 @@
 # Compiler contract
 
-`emit(module, *, options=Options())` accepts a string containing one MLIR module. It
+`emit(module, *, options=Options(), semantics=None)` accepts a string containing one MLIR module. It
 runs LLVM 22's `mlir-opt` for verification and generic printing. The module
 declares every global, initializer, function, and external effect. A caller
 supplies ordinary definitions for external symbols when linking the C program.
@@ -86,3 +86,19 @@ receive the values of earlier loads. This includes reads of constant
 arrays. Instrument the emitted source before compiling it. The C objects
 remain ordinary nonvolatile storage, so a native optimizer can eliminate
 unused reads.
+
+## Optional names
+
+Pass a `Semantics` object to annotate a translation without changing its ABI.
+For example, `Semantics(addresses={("put", 0): {4096: "PORT"}}, views={("ram", 4): "ticks"})`
+names address 4096 for the first argument of `put` and names a view starting at
+element four of `ram`. Indices and argument numbers start at zero. The emitter
+uses a name for the exact literal or a constant addend of an address. It
+keeps byte offsets and integer wrapping. A view of a rank-one array uses
+the same storage and only factors out an offset when the addition cannot
+wrap. A scalar view names the existing object.
+
+Names must be unique C identifiers that do not clash with the module,
+generated identifiers or header macros. Definitions are local to the C
+source and removed after the functions. Source maps use the resulting
+line numbers. No target register map is built into the compiler.
