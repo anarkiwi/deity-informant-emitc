@@ -96,7 +96,14 @@ def expressions(blocks, uses, aliases, module):
             if op.name == "func.call" and len(op.res) == 1:
                 value = op.res[0]
                 users = uses[value]
-                if len(users) == 1 and value not in retained:
+                if (
+                    op.prop("callee")[1:] in module.indexed
+                    and users
+                    and all(u.name == "func.call" and u.parent is block for u in users)
+                ):
+                    inline.add(value)
+                    at[op] = max(at[u] for u in users)
+                elif len(users) == 1 and value not in retained:
                     user = users[0]
                     direct = (
                         user.name == "func.return"
@@ -245,6 +252,8 @@ def coalesce(fn, reserved):
         for target, indices, _ in op.edges():
             for (dst, _), i in zip(by_name[target].args, indices, strict=True):
                 src = op.args[i]
+                if src in fn.names or dst in fn.names:
+                    continue
                 if src == dst or values.get(dst) not in locals_:
                     continue
                 if src not in params and values.get(src) not in locals_:
@@ -254,7 +263,7 @@ def coalesce(fn, reserved):
                     if v not in slots:
                         slots[v] = 1 << len(slots)
     for v, name in values.items():
-        if name in locals_ and v not in slots and v not in reserved:
+        if name in locals_ and v not in slots and v not in reserved and v not in fn.names:
             slots[v] = 1 << len(slots)
     clash = _conflicts(blocks, slots, fn.inline, fn.operands)
     leader = {v: v for v in slots}

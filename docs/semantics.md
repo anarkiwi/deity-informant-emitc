@@ -125,3 +125,32 @@ Set `reuse_temporaries=False` to keep unrelated definitions separate, even
 when their lifetimes do not overlap. Edge copies may still coalesce.
 Independent loads of a named view or field inherit its name. For indexed
 address expressions the named base precedes the offset.
+
+## Indexed address constructors
+
+Declare a private external function such as `func.func private @address(i8) -> i16`
+and pass `Semantics(indexed={"address": ("FIELD", 0x1234, 3, "slot")})`.
+This supplies the pure implementation of the declaration. The C source
+defines `FIELD(index)` as `(0x1234u + (index) * 3u)` and calls it as
+`FIELD(slot)`. The declaration needs no external definition or prototype.
+The base and stride must be nonnegative integers satisfying
+`base + 255 * stride <= 65535`. Computed selectors are evaluated once and
+narrowed to a byte before substitution. A shared address can appear at
+several call sites without repeating effects.
+
+## Parameter and operand names
+
+Use bare function names without `@` and zero-based argument numbers.
+`Semantics(parameters={"send": ("slot", "value")})` names all parameters
+of `send` and suggests the same names for its callers' operands.
+`sinks={("send", 1): "pitch"}` overrides that suggestion for the second
+argument. A more specific key such as `("put", 1, "address")` applies
+when another operand of `put` is the direct result of the indexed
+constructor `address` and no other constructor is present.
+
+Explicit parameter names take priority in the function body. Inferred
+names require agreement among uses, including indexed selectors and
+loop counters. Independent values keep distinct names, using numeric
+suffixes to avoid collisions with symbols, macros and other locals.
+Use valid C identifiers outside the generated name prefix. Metadata for
+absent functions is permitted so separate units can share a description.
