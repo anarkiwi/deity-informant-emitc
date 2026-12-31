@@ -1,6 +1,6 @@
 """Names for proven address constants and physical storage views."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from .expressions import Expr, constant
@@ -8,11 +8,78 @@ from .expressions import Expr, constant
 
 @dataclass(frozen=True, slots=True)
 class Semantics:
-    """Optional names keyed by (callee, argument number) and (global, element offset)."""
+    """Optional storage, indexed constructor and call operand semantics."""
 
     addresses: dict[tuple[str, int], dict[int, str]] = field(default_factory=dict)
     views: dict[tuple[str, int], str] = field(default_factory=dict)
     records: dict[str, tuple[str, tuple[str, ...]]] = field(default_factory=dict)
+    indexed: dict[str, tuple[str, int, int, str]] = field(default_factory=dict)
+    parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    sinks: dict[tuple[str, int] | tuple[str, int, str], str] = field(default_factory=dict)
+
+
+def _unique(stem, taken, suffixes):
+    name = stem
+    while name in taken:
+        suffixes[stem] += 1
+        name = f"{stem}_{suffixes[stem]}"
+    taken.add(name)
+    return name
+
+
+def _call_hints(fn, calls):
+    """Use the indexed destination only when it identifies a single constructor."""
+    module = fn.module
+    layout = module.semantics
+    constructors = {op.res[0]: name for op, name in calls if name in module.indexed}
+    for op, name in calls:
+        if name in module.indexed:
+            selector = op.args[0]
+            # A macro argument has no implicit conversion to the parameter's byte type.
+            fn.inline.discard(selector)
+            yield selector, module.indexed[name][3]
+            continue
+        params = layout.parameters.get(name)
+        if not (params or layout.sinks):
+            continue
+        destinations = {constructors[v] for v in op.args if v in constructors}
+        destination = destinations.pop() if len(destinations) == 1 else None
+        for i, v in enumerate(op.args):
+            if v in constructors:
+                continue
+            hint = layout.sinks.get((name, i, destination)) or layout.sinks.get((name, i))
+            if hint or params:
+                yield fn.forwarded.get(v, v), hint or params[i]
+
+
+def local_names(fn):
+    """Infer direct call operands, reserving explicit parameter names first."""
+    module = fn.module
+    layout = module.semantics
+    if not (layout.parameters or module.indexed or layout.sinks):
+        return {}
+    taken = module.unavailable.copy()
+    suffixes = Counter()
+    names = {}
+    if params := layout.parameters.get(fn.name):
+        for (arg, _), hint in zip(fn.blocks[0].args, params, strict=True):
+            names[arg] = _unique(hint, taken, suffixes)
+    calls = []
+    skip = set(fn.literals)
+    for block in fn.blocks:
+        for op in block.ops:
+            if op.name == "func.call":
+                calls.append((op, op.prop("callee")[1:]))
+            if op.name in ("arith.constant", "ub.poison") or len(op.res) > 1:
+                skip.update(op.res)
+    hints = defaultdict(set)
+    for v, label in _call_hints(fn, calls):
+        if v not in skip and v not in names:
+            hints[v].add(label)
+    for v, labels in hints.items():
+        if len(labels) == 1:
+            names[v] = _unique(next(iter(labels)), taken, suffixes)
+    return names
 
 
 def address_uses(blocks, semantics):
@@ -130,7 +197,7 @@ def name_loads(fn):
     if not (layout.views or layout.records):
         return
     owners = Counter(fn.values.values())
-    used = set()
+    used = fn.module.unavailable.union(fn.names.values())
     suffixes = Counter()
     for block in fn.blocks:
         for op in block.ops:
@@ -138,7 +205,7 @@ def name_loads(fn):
                 continue
             key = op.res[0]
             old = fn.values.get(key)
-            if old not in fn.locals or owners[old] != 1:
+            if key in fn.names or old not in fn.locals or owners[old] != 1:
                 continue
             array = fn.values.get(op.args[0])
             index = fn.forwarded.get(op.args[1], op.args[1])
@@ -146,12 +213,11 @@ def name_loads(fn):
             label = op.record_field or layout.views.get((array, base))
             if not label or array in layout.records and not op.record_field:
                 continue
-            stem = f"{fn.module.prefix}load_{label}"
-            name = stem
-            while name in used:
-                suffixes[stem] += 1
-                name = f"{stem}_{suffixes[stem]}"
-            used.add(name)
+            compact = layout.parameters or layout.indexed or layout.sinks or op.record_field
+            stem = label
+            if not compact or label.startswith(fn.module.prefix):
+                stem = f"{fn.module.prefix}load_{label}"
+            name = _unique(stem, used, suffixes)
             fn.values[key] = name
             if old in fn.local_defs:
                 fn.local_defs.remove(old)

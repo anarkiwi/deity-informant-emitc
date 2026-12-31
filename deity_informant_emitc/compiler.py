@@ -16,6 +16,7 @@ _KEYWORDS = frozenset("""
 auto break case char const continue default do double else enum extern float for goto if
 inline int long register restrict return short signed sizeof static struct switch typedef
 union unsigned void volatile while _Bool _Complex _Imaginary bool true false size_t NULL
+ptrdiff_t wchar_t offsetof CHAR_BIT MB_LEN_MAX
 """.split())
 
 
@@ -45,8 +46,13 @@ class Result:
 
 def _symbol(name):
     if (
-        not re.fullmatch("[A-Za-z][A-Za-z_0-9]*", name)
+        not isinstance(name, str)
+        or not re.fullmatch("[A-Za-z][A-Za-z_0-9]*", name)
         or name in _KEYWORDS
+        or re.fullmatch(
+            r"(?:S?CHAR|UCHAR|U?SHRT|U?LONG|U?LLONG|PTRDIFF|SIG_ATOMIC|WCHAR|WINT)_(?:MIN|MAX)",
+            name,
+        )
         or re.fullmatch(r"u?int(?:_fast|_least)?(?:8|16|32|64|ptr|max)_t|U?INT\w+|SIZE_MAX", name)
     ):
         raise ValueError(f"unsupported C symbol {name!r}")
@@ -108,6 +114,7 @@ class Module:
         self.members = {}
         self.record_declarations = []
         self.functions = []
+        self.indexed = {}
         self.pieces = {}
         ops = top.regions[0][0].ops
         names = set()
@@ -119,6 +126,13 @@ class Module:
         while any(n.startswith(self.prefix) for n in names):
             self.prefix += "_"
         self.reserved = names | {"mlir_state", "MLIR_STATE_MEMBERS_DEFINED"}
+        self.unavailable = self.reserved.union(semantics.views.values())
+        for values in semantics.addresses.values():
+            self.unavailable.update(values.values())
+        for key, hint in semantics.sinks.items():
+            if len(key) not in (2, 3) or not isinstance(key[1], int) or key[1] < 0:
+                raise ValueError(f"invalid sink {key!r}")
+            self.check_local(hint)
         bounds = {}
         for array, offset in semantics.views:
             if not isinstance(offset, int) or offset < 0:
@@ -128,6 +142,16 @@ class Module:
         for op in ops:
             name = op.prop("sym_name")
             private = op.prop("sym_visibility") == "private"
+            if name in semantics.indexed:
+                if (
+                    op.name != "func.func"
+                    or not private
+                    or op.regions[0]
+                    or op.prop("function_type") != "(i8) -> i16"
+                ):
+                    raise ValueError(f"expected private indexed declaration (i8) -> i16 for {name}")
+                self.indexed[name] = semantics.indexed[name]
+                continue
             if op.name == "memref.global":
                 scalar = options.scalarize and re.fullmatch(
                     r"memref<1x(i[0-9]+|index)>", op.prop("type")
@@ -144,6 +168,7 @@ class Module:
                         raise ValueError(f"conflicting record name {logical!r}")
                     self.record_declarations.extend(records.declare(logical, fields, _symbol))
                     self.reserved.update((logical, check, *fields))
+                    self.unavailable.add(check)
                     scalar = False
                 if scalar:
                     self.scalars.add(name)
@@ -167,6 +192,12 @@ class Module:
                     self.constants.add(name)
             else:
                 args, results = map(ir.type_list, op.prop("function_type").split("->"))
+                if name in semantics.parameters:
+                    params = semantics.parameters[name]
+                    if isinstance(params, str) or len(params) != len(args):
+                        raise ValueError(f"incorrect parameter count for {name}")
+                    for hint in params:
+                        self.check_local(hint)
                 ret = self.return_type(tuple(results))
                 body = op.regions[0]
                 static = private and bool(body)
@@ -188,6 +219,18 @@ class Module:
 
         if self.members:
             self._state(names)
+        for macro, base, stride, hint in self.indexed.values():
+            if (
+                not all(
+                    isinstance(n, int) and not isinstance(n, bool) and n >= 0
+                    for n in (base, stride)
+                )
+                or base + stride * 255 > 65535
+            ):
+                raise ValueError(f"invalid indexed range for {macro}")
+            self.check_local(hint)
+            self.unavailable.add(macro)
+            self.define(macro, f"(0x{base:04x}u + (index) * {stride}u)", indexed=True)
         self.pure = {
             op.prop("sym_name")
             for op, _ in self.functions
@@ -201,7 +244,14 @@ class Module:
             )
         }
 
-    def define(self, name, value):
+        self.pure.update(self.indexed)
+
+    def check_local(self, name):
+        if _symbol(name).startswith(self.prefix):
+            raise ValueError(f"conflicting generated name {name!r}")
+
+    def define(self, name, value, *, indexed=False):
+        value = ("(index) " if indexed else " ") + value
         if name in self.definitions:
             if self.definitions[name] != value:
                 raise ValueError(f"ambiguous semantic name {name!r}")
@@ -213,7 +263,7 @@ class Module:
         ):
             raise ValueError(f"conflicting semantic name {name!r}")
         self.definitions[name] = value
-        self.write(f"#define {name} {value}")
+        self.write(f"#define {name}{value}")
 
     def _state(self, names):
         """One public object with a common member order across compilation units."""

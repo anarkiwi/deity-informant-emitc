@@ -43,13 +43,15 @@ class Function:
             if module.options.inline
             else set()
         )
-        operands = expanded(self.blocks, self.inline, self.forwarded)
-        self.operands = operands
         self.literals = (
             constant_arguments(self.blocks, self.by_name) if module.options.inline else {}
         )
         for value in defaults:
             self.literals.pop(value, None)
+        self.names = semantics.local_names(self)
+        self.inline.difference_update(self.names)
+        operands = expanded(self.blocks, self.inline, self.forwarded)
+        self.operands = operands
         owners = {v: b for b in self.blocks for op in b.ops for v in op.res}
         self.crossing = {
             a
@@ -62,14 +64,14 @@ class Function:
         for b in self.blocks:
             for i, (v, t) in enumerate(b.args):
                 if b is self.blocks[0]:
-                    name = f"{module.prefix}arg{i}"
+                    name = self.names.get(v, f"{module.prefix}arg{i}")
                     self.params.append(f"{ctype(t)} {name}")
                 elif v in self.literals:
                     self.foldable.add(v)
                     name = expression(self.literals[v], [])
                     self.origins[v] = (self.literals[v].where,)
                 elif self.uses[v]:
-                    name = self.temp(ctype(t))
+                    name = self.temp(ctype(t), v)
                 else:
                     continue
                 self.values[v] = name
@@ -106,14 +108,14 @@ class Function:
         self.conditional = {}
         self.saved = None
 
-    def temp(self, typ):
-        name = f"{self.module.prefix}v{self.serial}"
+    def temp(self, typ, value=None):
+        name = self.names.get(value, f"{self.module.prefix}v{self.serial}")
         self.serial += 1
         self.locals[name] = typ
         return name
 
     def definition(self, op, typ):
-        name = self.temp(typ)
+        name = self.temp(typ, op.res[0] if len(op.res) == 1 else None)
         if not self.crossing.intersection(op.res) and all(
             user.parent is op.parent for v in op.res for user in self.uses[v]
         ):
@@ -238,7 +240,14 @@ class Function:
             elif op.name == "arith.cmpi":
                 rhs = sign_test(op, self.values, self.constants, self.shifts) or rhs
         elif op.name == "func.call":
-            rhs = f"{op.prop('callee')[1:]}({', '.join(args)})"
+            callee = op.prop("callee")[1:]
+            if callee in self.module.indexed:
+                callee = self.module.indexed[callee][0]
+                if op.args[0] in self.foldable and op.res[0] in self.inline:
+                    self.foldable.add(op.res[0])
+                if not self.uses[op.res[0]]:
+                    callee = "(void)" + callee
+            rhs = f"{callee}({', '.join(args)})"
         elif op.name in ("memref.load", "memref.store"):
             store = op.name == "memref.store"
             array, *indices = args[int(store) :]
