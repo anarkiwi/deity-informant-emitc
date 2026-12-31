@@ -111,7 +111,8 @@ def test_induction_selector(tmp_path):
     assert "visit(FIELD(slot));" in result.source
 
 
-def test_named_helper_parameters_and_callers(tmp_path):
+@pytest.mark.parametrize("inline", [False, True])
+def test_named_helper_parameters_and_callers(tmp_path, inline):
     result = execute(
         tmp_path,
         DECL + """
@@ -132,13 +133,18 @@ def test_named_helper_parameters_and_callers(tmp_path):
         void put(uint16_t a,uint16_t x){ assert(a==0x123au && !x); }
         int main(void) { run(2,65535); }
         """,
+        Options(inline=inline),
         semantics=Semantics(
             indexed=INDEXED, parameters={"send": ("channel", "value")}, sinks={("send", 1): "pitch"}
         ),
     )
     assert "static void send(uint8_t channel, uint16_t value)" in result.source
-    assert "put(FIELD(channel), value);" in result.source
-    assert "send(channel, pitch);" in result.source
+    if inline:
+        assert "put(FIELD(channel), value);" in result.source
+        assert "send(channel, mlir_arg1 + 1u);" in result.source
+        assert "pitch" not in result.source
+    else:
+        assert "send(channel, pitch);" in result.source
 
 
 def test_ambiguous_hints_and_collisions():
@@ -243,3 +249,167 @@ def test_independent_snapshot_names(tmp_path):
 def test_invalid_names(layout):
     with pytest.raises(ValueError):
         emit(WRITE, semantics=layout)
+
+
+def test_inline_paired_table_operands(tmp_path):
+    result = execute(
+        tmp_path,
+        """
+        memref.global constant @lower : memref<4xi8> = dense<[1,2,3,4]>
+        memref.global constant @upper : memref<4xi8> = dense<[9,8,7,6]>
+        func.func private @send(i16)
+        func.func private @pack(%l:i8,%h:i8)->i16 {
+            %bits = arith.constant 8:i16
+            %lo = arith.extui %l:i8 to i16
+            %hi = arith.extui %h:i8 to i16
+            %msb = arith.shli %hi,%bits:i16
+            %word = arith.ori %lo,%msb:i16
+            return %word:i16
+        }
+        func.func @table(%offset:i8) {
+            %lo = memref.get_global @lower:memref<4xi8>
+            %hi = memref.get_global @upper:memref<4xi8>
+            %i = arith.index_castui %offset:i8 to index
+            %l = memref.load %lo[%i]:memref<4xi8>
+            %h = memref.load %hi[%i]:memref<4xi8>
+            %value = func.call @pack(%l,%h):(i8,i8)->i16
+            func.call @send(%value):(i16)->()
+            return
+        }
+        """,
+        """
+        unsigned n;
+        void send(uint16_t x) { assert(x==256*(9-n)+1+n); }
+        int main(void) { for(n=0;n<4;n++) table(n); }
+        """,
+        Options(reuse_temporaries=False),
+        semantics=Semantics(
+            parameters={"table": ("index",), "pack": ("low", "high")}, sinks={("send", 0): "pitch"}
+        ),
+    )
+    assert "send(pack(lower[index], upper[index]));" in result.source
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+def test_snapshot_beats_parameter_hint(tmp_path, reuse):
+    result = execute(
+        tmp_path,
+        """
+        memref.global @bytes : memref<2xi8> = dense<7>
+        memref.global @status : memref<2xi8> = dense<13>
+        func.func private @change()
+        func.func private @pair(i8,i8)
+        func.func @sample() {
+            %ref = memref.get_global @bytes : memref<2xi8>
+            %flags = memref.get_global @status : memref<2xi8>
+            %i = arith.constant 0:index
+            %x = memref.load %ref[%i]:memref<2xi8>
+            %y = memref.load %flags[%i]:memref<2xi8>
+            func.call @change():()->()
+            func.call @pair(%x,%y):(i8,i8)->()
+            return
+        }
+        """,
+        """
+        void change(void) { ++mlir_state.rows[0].level; ++mlir_state.status[0]; }
+        void pair(uint8_t x,uint8_t y) { assert(x==7 && y==13); }
+        int main(void) { sample(); }
+        """,
+        Options(reuse_temporaries=reuse, group_state=True),
+        semantics=Semantics(
+            records={"bytes": ("rows", ("level", "mode"))},
+            views={("status", 0): "flags"},
+            parameters={"pair": ("low", "high")},
+        ),
+    )
+    assert "pair(level, flags_1);" in result.source
+
+
+JOIN = """
+func.func private @send(i16)
+func.func @select_word(%x:i16,%b:i1) {
+    %m1=arith.constant 255:i16
+    %m2=arith.constant -256:i16
+    %low=arith.andi %x,%m1:i16
+    %high=arith.andi %x,%m2:i16
+    cf.cond_br %b,^left,^right
+^left:
+    cf.br ^merge(%low:i16)
+^right:
+    cf.br ^merge(%high:i16)
+^merge(%word:i16):
+    func.call @send(%word):(i16)->()
+    return
+}
+"""
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_role_through_masked_join(tmp_path, inline):
+    options = Options(inline=inline)
+    result = execute(
+        tmp_path,
+        JOIN,
+        """
+        static unsigned expected;
+        void send(uint16_t x) { assert(x==expected); }
+        int main(void) {
+            for (unsigned x=0;x<65536;x++) {
+                expected=x & 255u; select_word(x,true);
+                expected=x & 65280u; select_word(x,false);
+            }
+        }
+        """,
+        options,
+        semantics=Semantics(sinks={("send", 0): "pitch"}),
+    )
+    assert "uint16_t mlir_arg0, bool mlir_arg1" in result.source
+    assert "send(pitch" in result.source
+    assert result.source.count(" = ") == emit(JOIN, options=options).source.count(" = ")
+    if not inline:
+        assert "pitch = mlir_arg0 & 0xffu;" in result.source
+        assert "pitch_1 = mlir_arg0 & 0xff00u;" in result.source
+
+
+def test_loop_role_and_conflicting_destinations():
+    source = """
+    func.func private @send(i16)
+    func.func private @store(i16)
+    func.func @run(%seed:i16,%n:i8) {
+        %one=arith.constant 1:i8
+        %zero=arith.constant 0:i8
+        cf.br ^loop(%seed,%n:i16,i8)
+    ^loop(%v:i16,%count:i8):
+        %next=arith.subi %count,%one:i8
+        %done=arith.cmpi eq,%next,%zero:i8
+        cf.cond_br %done,^exit(%v:i16),^loop(%v,%next:i16,i8)
+    ^exit(%out:i16):
+        func.call @send(%out):(i16)->()
+        func.call @store(%v):(i16)->()
+        return
+    }
+    """
+    for name in ("pitch", "position"):
+        result = emit(
+            source,
+            options=Options(inline=False),
+            semantics=Semantics(sinks={("send", 0): "pitch", ("store", 0): name}),
+        )
+        assert ("void run(uint16_t pitch," in result.source) == (name == "pitch")
+        assert ("void run(uint16_t mlir_arg0," in result.source) == (name == "position")
+
+
+def test_role_stops_at_widening():
+    result = emit(
+        """
+        func.func private @send(i16)
+        func.func @run(%seed:i8) {
+            %x = arith.extui %seed:i8 to i16
+            func.call @send(%x):(i16)->()
+            return
+        }
+        """,
+        semantics=Semantics(sinks={("send", 0): "pitch"}),
+    )
+    assert "send(mlir_arg0);" in result.source
+    assert "pitch" not in result.source
