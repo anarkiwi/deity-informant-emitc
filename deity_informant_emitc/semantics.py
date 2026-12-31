@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+import re
 
 from .expressions import Expr, constant
 
@@ -16,6 +17,7 @@ class Semantics:
     indexed: dict[str, tuple[str, int, int, str]] = field(default_factory=dict)
     parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sinks: dict[tuple[str, int] | tuple[str, int, str], str] = field(default_factory=dict)
+    values: dict[str, str] = field(default_factory=dict)
 
 
 def _unique(stem, taken, suffixes):
@@ -203,53 +205,98 @@ def updates(fn):
     return result
 
 
-def _load_names(fn, hints, explicit):
-    """Prefer the storage role of an independent load to a callee's parameter name."""
+_TAG = re.compile(r'^"((?:[^"\\]|\\.)+)"(?=\(|$)')
+
+
+def _value_names(fn):
+    """Only materialized single results with matching origins have fallback roles."""
+    labels = fn.module.semantics.values
+    fallback = {}
+
+    def role(where):
+        match = _TAG.match(where)
+        return labels.get(match[1]) if match else None
+
+    if labels:
+        for block in fn.blocks:
+            for op in block.ops:
+                if len(op.res) != 1 or fn.values.get(op.res[0]) not in fn.locals:
+                    continue
+                name = role(op.where)
+                if name and all(role(where) == name for where in fn.shared.get(op, ())):
+                    fallback[op.res[0]] = name
+    return fallback
+
+
+def _storage_names(fn, hints, explicit, fallback):
+    """Prefer the target of a proven read or update to a callee's parameter name."""
     layout = fn.module.semantics
     if not (layout.views or layout.records):
         return
     for block in fn.blocks:
         for op in block.ops:
-            if op.name != "memref.load" or len(op.args) != 2:
+            update = op.name == "memref.store" and op in fn.updates
+            if op.name != "memref.load" and not update:
                 continue
-            key = op.res[0]
-            if key in explicit or fn.values.get(key) not in fn.locals:
+            key = op.args[0] if update else op.res[0]
+            if len(op.args) != 2 + update or key in explicit or fn.values.get(key) not in fn.locals:
                 continue
-            if fn.module.options.reuse_temporaries and key not in hints:
+            if key in hints and hints[key] is None:
                 continue
-            array = fn.values.get(op.args[0])
-            index = fn.forwarded.get(op.args[1], op.args[1])
+            if (
+                fn.module.options.reuse_temporaries
+                and key not in hints
+                and not (update or fallback.get(key))
+            ):
+                continue
+            array = fn.values.get(op.args[-2])
+            index = fn.forwarded.get(op.args[-1], op.args[-1])
             base = fn.offsets.get(index, (0,))[0]
             label = op.record_field or layout.views.get((array, base))
             if not label or array in layout.records and not op.record_field:
                 continue
-            compact = layout.parameters or layout.indexed or layout.sinks or op.record_field
-            if not compact or label.startswith(fn.module.prefix):
+            compact = (
+                layout.parameters
+                or layout.indexed
+                or layout.sinks
+                or op.record_field
+                or fallback.get(key)
+            )
+            if update:
+                label = f"next_{label}"
+            elif not compact or label.startswith(fn.module.prefix):
                 label = f"{fn.module.prefix}load_{label}"
             hints[key] = label
 
 
-def name_locals(fn):
+def name_locals(fn, record_indices):
     """Rename existing storage only when all its SSA occupants agree."""
     params = fn.module.semantics.parameters.get(fn.name)
     hints, explicit = _call_roles(fn)
     if hints:
         _propagate(fn, hints)
-    _load_names(fn, hints, explicit)
-    if not (hints or params):
+    if record_indices:
+        for v, name in fn.values.items():
+            if v in record_indices and name in fn.locals:
+                hints.setdefault(v, "record_index")
+    fallback = _value_names(fn)
+    _storage_names(fn, hints, explicit, fallback)
+    if not (hints or params or fallback):
         return
     args = [fn.values[v] for v, _ in fn.blocks[0].args]
     slots = fn.locals.keys() | set(args)
-    labels = {}
+    labels, primary = {}, {}
     for v, name in fn.values.items():
         if name in slots:
-            _merge(labels, name, hints.get(v))
+            if fallback and v in hints:
+                primary[name] = None
+            _merge(labels, name, hints.get(v, fallback.get(v)))
     taken, suffixes = fn.module.unavailable.copy(), Counter()
     renames = {}
     if params:
         for name, hint in zip(args, params, strict=True):
             renames[name] = _unique(hint, taken, suffixes)
-    for name, hint in labels.items():
+    for name, hint in (primary | labels).items():
         if hint and name not in renames:
             renames[name] = _unique(hint, taken, suffixes)
     fn.values = {v: renames.get(name, name) for v, name in fn.values.items()}

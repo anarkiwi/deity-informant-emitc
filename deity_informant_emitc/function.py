@@ -12,7 +12,7 @@ from .lifetime import coalesce, constant_arguments, expanded, expressions, forwa
 
 
 class Function:
-    def __init__(self, module, op, ret):
+    def __init__(self, module, op, ret, record_indices=()):
         self.module = module
         self.op = op
         self.ret = ret
@@ -105,8 +105,8 @@ class Function:
 
         self.addresses = semantics.address_uses(self.blocks, module.semantics)
         self.offsets = semantics.offsets(self)
-        semantics.name_locals(self)
         self.updates = semantics.updates(self) if self.inline else {}
+        semantics.name_locals(self, record_indices)
         self.lines = []
         self.used_labels = set()
         self.conditional = {}
