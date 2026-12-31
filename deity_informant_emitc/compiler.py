@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from math import prod
 
-from . import ir
+from . import ir, records
 from .arithmetic import ctype
 from .function import Function
 from .outline import partition
@@ -30,6 +30,8 @@ class Options:
     group_state: bool = False
     imported_data: bool = False
     preserve_loads: bool = False
+    shared_only: bool = False
+    reuse_temporaries: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +53,7 @@ def _symbol(name):
     return name
 
 
-def _array(op, name, scalar, member=False):
+def _array(op, name, scalar, member=False, record=None):
     typ = op.prop("type")
     match = re.fullmatch(r"memref<((?:[1-9][0-9]*x)+)(i[0-9]+|index)>", typ)
     if not match:
@@ -61,6 +63,13 @@ def _array(op, name, scalar, member=False):
     value = op.prop("initial_value")
     bounds = [] if scalar else (dims if member or value is not None else ["", *dims[1:]])
     decl = ctype(element) + " " + name + "".join(f"[{d}]" for d in bounds)
+    if record:
+        logical, fields = record
+        stride = len(fields)
+        if not member or element != "i8" or len(dims) != 1 or dims[0] % stride:
+            raise ValueError(f"invalid record storage for {name}")
+        dims = [dims[0] // stride, stride]
+        decl = f"struct mlir_record_{logical} {logical}[{dims[0]}]"
     if op.prop("constant") is not None:
         decl = "const " + decl
     if value is None:
@@ -71,6 +80,8 @@ def _array(op, name, scalar, member=False):
     if len(vals) != prod(dims):
         raise ValueError(f"invalid element count for {name}")
     if not scalar and not any(vals):
+        if record:
+            return decl, "{{0}}"
         return decl, "{0}"
     width = None if element == "index" else int(element[1:])
     values = [str(v % (1 << width) if width else v) + ("ULL" if width == 64 else "") for v in vals]
@@ -95,6 +106,7 @@ class Module:
         self.scalars = set()
         self.constants = set()
         self.members = {}
+        self.record_declarations = []
         self.functions = []
         self.pieces = {}
         ops = top.regions[0][0].ops
@@ -124,10 +136,19 @@ class Module:
                     size = re.fullmatch(r"memref<(\d+)x(?:i\d+|index)>", op.prop("type"))
                     if not size or bounds[name] >= int(size[1]):
                         raise ValueError(f"invalid view of {name} at {bounds[name]}")
+                record = semantics.records.get(name)
+                if record is not None:
+                    logical, fields = record
+                    check = f"mlir_record_{logical}_size"
+                    if (logical != name and _symbol(logical) in self.reserved) or check in names:
+                        raise ValueError(f"conflicting record name {logical!r}")
+                    self.record_declarations.extend(records.declare(logical, fields, _symbol))
+                    self.reserved.update((logical, check, *fields))
+                    scalar = False
                 if scalar:
                     self.scalars.add(name)
                 member = options.group_state and not private and op.prop("constant") is None
-                decl, init = _array(op, name, scalar, member)
+                decl, init = _array(op, name, scalar, member, record)
                 if member:
                     self.members[name] = (decl, init, op.where)
                 elif init is None:
@@ -204,7 +225,12 @@ class Module:
             raise ValueError("grouped state must be declared or defined as a whole")
         if self.options.imported_data and False in initialized:
             return
-        fields = [f"#ifndef {guard}", f"#define {guard}", "struct mlir_state {"]
+        fields = [
+            f"#ifndef {guard}",
+            f"#define {guard}",
+            *self.record_declarations,
+            "struct mlir_state {",
+        ]
         fields.extend(f"    {decl};" for decl, _, _ in self.members.values())
         fields.extend(("};", "#endif"))
         self.lines.extend(fields)
@@ -214,6 +240,8 @@ class Module:
         if True in initialized:
             self.write("struct mlir_state mlir_state = {")
             for name, (_, init, loc) in self.members.items():
+                if record := self.semantics.records.get(name):
+                    name = record[0]
                 self.write(f"    .{name} = {init},", (loc,))
             self.write("};")
         else:
@@ -243,6 +271,8 @@ class Module:
 
     def result(self):
         for op, ret in self.functions:
+            if self.record_declarations:
+                records.lower(op.regions[0], self.semantics.records)
             units = list(partition(self, op, ret))
             calls = Counter(
                 inst.prop("callee")[1:]

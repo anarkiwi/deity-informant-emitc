@@ -98,6 +98,8 @@ class Function:
 
         self.addresses = semantics.address_uses(self.blocks, module.semantics)
         self.offsets = semantics.offsets(self)
+        if not module.options.reuse_temporaries:
+            semantics.name_loads(self)
         self.updates = semantics.updates(self) if self.inline else {}
         self.lines = []
         self.used_labels = set()
@@ -159,7 +161,7 @@ class Function:
 
     def locations(self, op):
         origins = (loc for v in op.args for loc in self.origins.get(v, ()))
-        return tuple(dict.fromkeys((*origins, *self.shared.get(op, ()))))
+        return tuple(dict.fromkeys((*origins, *op.record_origins, *self.shared.get(op, ()))))
 
     def converted(self, op):
         """Can the enclosing C assignment, parameter or return perform this conversion?"""

@@ -87,6 +87,8 @@ class Op:
     succs: list = field(default_factory=list)
     where: str = ""
     attrs: str = ""
+    record_field: str | None = field(default=None, kw_only=True)
+    record_origins: tuple[str, ...] = field(default=(), kw_only=True)
 
     @cached_property
     def properties(self):

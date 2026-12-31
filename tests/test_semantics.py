@@ -50,7 +50,7 @@ def test_aliases_and_rollover(tmp_path, preserve):
         Options(group_state=True, preserve_loads=preserve),
         semantics=NAMES,
     )
-    assert "put(mlir_arg0 + PORT, 65530u)" in result.source
+    assert "put(PORT + mlir_arg0, 65530u)" in result.source
     assert "put(PORT, 4u)" in result.source
     assert "ticks[mlir_arg0]" in result.source
     assert ("--ticks[" in result.source) != preserve
@@ -92,3 +92,31 @@ def test_single_use_update_and_distinct_subscripts(tmp_path):
     """
     result = execute(tmp_path, program, "int main(void){ update(); assert(!a[0] && a[1]==1); }")
     assert result.source.count("++") == 1
+
+
+def test_name_independent_snapshots(tmp_path):
+    result = execute(
+        tmp_path,
+        """
+        memref.global @ram : memref<1xi8> = dense<10>
+        func.func private @change(i8)
+        func.func @run() -> i8 {
+            %i = arith.constant 0:index
+            %ref = memref.get_global @ram:memref<1xi8>
+            %a = memref.load %ref[%i]:memref<1xi8>
+            func.call @change(%a):(i8)->()
+            %b = memref.load %ref[%i]:memref<1xi8>
+            func.call @change(%b):(i8)->()
+            %c = arith.subi %b,%a:i8
+            return %c:i8
+        }
+        """,
+        """
+        void change(uint8_t x) { ram[0]=x+1; }
+        int main(void) { assert(run()==1 && ram[0]==12); }
+        """,
+        Options(reuse_temporaries=False),
+        semantics=Semantics(views={("ram", 0): "position"}),
+    )
+    assert "change(mlir_load_position)" in result.source
+    assert "change(mlir_load_position_1)" in result.source

@@ -435,7 +435,8 @@ def partition(module, op, ret):
             return replace(op, props=props, regions=[body])
 
         arms = []
-        for region, split, switch in _arms(blocks):
+        shared_only = module.options.shared_only
+        for region, split, switch in (() if shared_only else _arms(blocks)):
             if split in (_arm, _fork):
                 _, members, _ = region
                 controls, effects = _counts(blocks, members)
@@ -456,7 +457,7 @@ def partition(module, op, ret):
             units.append((func, result))
         for func, result in units:
             region = func.regions[0]
-            for target in _terminal_arms(region, result == "bool"):
+            for target in (() if shared_only else _terminal_arms(region, result == "bool")):
                 body = _split(region, target, next_name(), capture)
                 if body:
                     yield helper(body), result

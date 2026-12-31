@@ -7,7 +7,13 @@ from .ir import Block, Op
 
 
 def _key(op, aliases):
-    return op.name, op.props, tuple(map(tuple, op.types)), tuple(aliases.get(v, v) for v in op.args)
+    return (
+        op.name,
+        op.props,
+        op.record_field,
+        tuple(map(tuple, op.types)),
+        tuple(aliases.get(v, v) for v in op.args),
+    )
 
 
 def _prefix(block):
@@ -44,7 +50,12 @@ def _hoist(block, left, right, origins):
         op.args = [aliases.get(v, v) for v in op.args]
     for op, other in matches.items():
         op.parent = block
-        origins[op] = (*origins.get(op, ()), other.where, *origins.get(other, ()))
+        origins[op] = (
+            *origins.get(op, ()),
+            other.where,
+            *other.record_origins,
+            *origins.get(other, ()),
+        )
     block.ops[-1:-1] = [op for op in prefix if op in matches]
     return aliases
 
@@ -221,7 +232,13 @@ def common_arms(blocks):
 def _suffix(left, right):
     pairs = []
     for a, b in zip(reversed(left.ops), reversed(right.ops)):
-        if a.name != b.name or a.types != b.types or a.props != b.props or a.succs != b.succs:
+        if (
+            a.name != b.name
+            or a.types != b.types
+            or a.props != b.props
+            or a.succs != b.succs
+            or a.record_field != b.record_field
+        ):
             break
         pairs.append((a, b))
     if not any(a.name in ("memref.store", "func.call") for a, _ in pairs):
@@ -271,7 +288,7 @@ def _factor(left, right, origins):
         a.args = [mapped[x, y] for x, y in zip(a.args, b.args)]
         a.parent = tail
         tail.ops.append(a)
-        origins[a] = (*origins.get(a, ()), b.where, *origins.get(b, ()))
+        origins[a] = (*origins.get(a, ()), b.where, *b.record_origins, *origins.get(b, ()))
     for i, block in enumerate((left, right)):
         edge = Op(
             "cf.br",
