@@ -32,9 +32,15 @@ class Function:
         self.foldable = set()
         self.shifts = {}
         self.name = op.prop("sym_name")
-        self.params = []
+        selectors = set()
         for b in self.blocks:
             for inst in b.ops:
+                if (
+                    module.indexed
+                    and inst.name == "func.call"
+                    and inst.prop("callee")[1:] in module.indexed
+                ):
+                    selectors.add(inst.args[0])
                 for v in inst.args:
                     self.uses[v].append(inst)
         self.forwarded = forwarded(self.blocks, self.uses) if module.options.inline else {}
@@ -48,8 +54,8 @@ class Function:
         )
         for value in defaults:
             self.literals.pop(value, None)
-        self.names = semantics.local_names(self)
-        self.inline.difference_update(self.names)
+        # Macro arguments lack the implicit byte conversion of a function parameter.
+        self.inline.difference_update(selectors)
         operands = expanded(self.blocks, self.inline, self.forwarded)
         self.operands = operands
         owners = {v: b for b in self.blocks for op in b.ops for v in op.res}
@@ -64,14 +70,13 @@ class Function:
         for b in self.blocks:
             for i, (v, t) in enumerate(b.args):
                 if b is self.blocks[0]:
-                    name = self.names.get(v, f"{module.prefix}arg{i}")
-                    self.params.append(f"{ctype(t)} {name}")
+                    name = f"{module.prefix}arg{i}"
                 elif v in self.literals:
                     self.foldable.add(v)
                     name = expression(self.literals[v], [])
                     self.origins[v] = (self.literals[v].where,)
                 elif self.uses[v]:
-                    name = self.temp(ctype(t), v)
+                    name = self.temp(ctype(t))
                 else:
                     continue
                 self.values[v] = name
@@ -91,7 +96,7 @@ class Function:
                 for name in user.succs
                 if any(v == inst.args[0] for v, _ in self.by_name[name].args)
             )
-            aliases = coalesce(self, reserved)
+            aliases = coalesce(self, reserved | selectors)
             for v, name in self.values.items():
                 self.values[v] = aliases.get(name, name)
             for name, group in aliases.items():
@@ -100,22 +105,21 @@ class Function:
 
         self.addresses = semantics.address_uses(self.blocks, module.semantics)
         self.offsets = semantics.offsets(self)
-        if not module.options.reuse_temporaries:
-            semantics.name_loads(self)
+        semantics.name_locals(self)
         self.updates = semantics.updates(self) if self.inline else {}
         self.lines = []
         self.used_labels = set()
         self.conditional = {}
         self.saved = None
 
-    def temp(self, typ, value=None):
-        name = self.names.get(value, f"{self.module.prefix}v{self.serial}")
+    def temp(self, typ):
+        name = f"{self.module.prefix}v{self.serial}"
         self.serial += 1
         self.locals[name] = typ
         return name
 
     def definition(self, op, typ):
-        name = self.temp(typ, op.res[0] if len(op.res) == 1 else None)
+        name = self.temp(typ)
         if not self.crossing.intersection(op.res) and all(
             user.parent is op.parent for v in op.res for user in self.uses[v]
         ):
@@ -439,7 +443,7 @@ class Function:
         static = "static " if self.op.prop("sym_visibility") == "private" else ""
         if inline_hint:
             static = "static inline "
-        args = ", ".join(self.params) or "void"
+        args = ", ".join(f"{ctype(t)} {self.values[v]}" for v, t in self.blocks[0].args) or "void"
         write = self.module.write
         write("")
         write(f"{static}{self.ret} {self.name}({args}) {{", (self.op.where,))

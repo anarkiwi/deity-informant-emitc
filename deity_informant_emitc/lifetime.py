@@ -252,8 +252,6 @@ def coalesce(fn, reserved):
         for target, indices, _ in op.edges():
             for (dst, _), i in zip(by_name[target].args, indices, strict=True):
                 src = op.args[i]
-                if src in fn.names or dst in fn.names:
-                    continue
                 if src == dst or values.get(dst) not in locals_:
                     continue
                 if src not in params and values.get(src) not in locals_:
@@ -263,7 +261,7 @@ def coalesce(fn, reserved):
                     if v not in slots:
                         slots[v] = 1 << len(slots)
     for v, name in values.items():
-        if name in locals_ and v not in slots and v not in reserved and v not in fn.names:
+        if name in locals_ and v not in slots and v not in reserved:
             slots[v] = 1 << len(slots)
     clash = _conflicts(blocks, slots, fn.inline, fn.operands)
     leader = {v: v for v in slots}

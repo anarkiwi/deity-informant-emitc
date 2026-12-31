@@ -34,10 +34,7 @@ def _call_hints(fn, calls):
     constructors = {op.res[0]: name for op, name in calls if name in module.indexed}
     for op, name in calls:
         if name in module.indexed:
-            selector = op.args[0]
-            # A macro argument has no implicit conversion to the parameter's byte type.
-            fn.inline.discard(selector)
-            yield selector, module.indexed[name][3]
+            yield op.args[0], module.indexed[name][3], True
             continue
         params = layout.parameters.get(name)
         if not (params or layout.sinks):
@@ -49,37 +46,52 @@ def _call_hints(fn, calls):
                 continue
             hint = layout.sinks.get((name, i, destination)) or layout.sinks.get((name, i))
             if hint or params:
-                yield fn.forwarded.get(v, v), hint or params[i]
+                yield v, hint or params[i], bool(hint)
 
 
-def local_names(fn):
-    """Infer direct call operands, reserving explicit parameter names first."""
-    module = fn.module
-    layout = module.semantics
-    if not (layout.parameters or module.indexed or layout.sinks):
-        return {}
-    taken = module.unavailable.copy()
-    suffixes = Counter()
-    names = {}
-    if params := layout.parameters.get(fn.name):
-        for (arg, _), hint in zip(fn.blocks[0].args, params, strict=True):
-            names[arg] = _unique(hint, taken, suffixes)
-    calls = []
-    skip = set(fn.literals)
+def _merge(hints, key, label):
+    """Each role can change from unknown to unique to ambiguous."""
+    if key not in hints:
+        hints[key] = label
+        return True
+    if hints[key] is not None and hints[key] != label:
+        hints[key] = None
+        return True
+    return False
+
+
+def _call_roles(fn):
+    """Collect direct operand roles before propagating them across branches."""
+    layout = fn.module.semantics
+    hints, explicit = {}, set()
+    if layout.parameters or fn.module.indexed or layout.sinks:
+        calls = [
+            (op, op.prop("callee")[1:])
+            for block in fn.blocks
+            for op in block.ops
+            if op.name == "func.call"
+        ]
+        for v, label, direct in _call_hints(fn, calls):
+            _merge(hints, v, label)
+            if direct:
+                explicit.add(v)
+    return hints, explicit
+
+
+def _propagate(fn, hints):
+    """Only an edge copy transfers a role to an incoming alternative."""
+    incoming = defaultdict(list)
     for block in fn.blocks:
-        for op in block.ops:
-            if op.name == "func.call":
-                calls.append((op, op.prop("callee")[1:]))
-            if op.name in ("arith.constant", "ub.poison") or len(op.res) > 1:
-                skip.update(op.res)
-    hints = defaultdict(set)
-    for v, label in _call_hints(fn, calls):
-        if v not in skip and v not in names:
-            hints[v].add(label)
-    for v, labels in hints.items():
-        if len(labels) == 1:
-            names[v] = _unique(next(iter(labels)), taken, suffixes)
-    return names
+        op = block.ops[-1]
+        for target, indices, _ in op.edges():
+            for (arg, _), i in zip(fn.by_name[target].args, indices, strict=True):
+                incoming[arg].append(op.args[i])
+    pending = list(hints)
+    while pending:
+        arg = pending.pop()
+        for v in incoming.get(arg, ()):
+            if _merge(hints, v, hints[arg]):
+                pending.append(v)
 
 
 def address_uses(blocks, semantics):
@@ -191,21 +203,19 @@ def updates(fn):
     return result
 
 
-def name_loads(fn):
-    """Name independent load results after their source view or field."""
+def _load_names(fn, hints, explicit):
+    """Prefer the storage role of an independent load to a callee's parameter name."""
     layout = fn.module.semantics
     if not (layout.views or layout.records):
         return
-    owners = Counter(fn.values.values())
-    used = fn.module.unavailable.union(fn.names.values())
-    suffixes = Counter()
     for block in fn.blocks:
         for op in block.ops:
             if op.name != "memref.load" or len(op.args) != 2:
                 continue
             key = op.res[0]
-            old = fn.values.get(key)
-            if key in fn.names or old not in fn.locals or owners[old] != 1:
+            if key in explicit or fn.values.get(key) not in fn.locals:
+                continue
+            if fn.module.options.reuse_temporaries and key not in hints:
                 continue
             array = fn.values.get(op.args[0])
             index = fn.forwarded.get(op.args[1], op.args[1])
@@ -214,12 +224,34 @@ def name_loads(fn):
             if not label or array in layout.records and not op.record_field:
                 continue
             compact = layout.parameters or layout.indexed or layout.sinks or op.record_field
-            stem = label
             if not compact or label.startswith(fn.module.prefix):
-                stem = f"{fn.module.prefix}load_{label}"
-            name = _unique(stem, used, suffixes)
-            fn.values[key] = name
-            if old in fn.local_defs:
-                fn.local_defs.remove(old)
-                fn.local_defs.add(name)
-            fn.locals[name] = fn.locals.pop(old)
+                label = f"{fn.module.prefix}load_{label}"
+            hints[key] = label
+
+
+def name_locals(fn):
+    """Rename existing storage only when all its SSA occupants agree."""
+    params = fn.module.semantics.parameters.get(fn.name)
+    hints, explicit = _call_roles(fn)
+    if hints:
+        _propagate(fn, hints)
+    _load_names(fn, hints, explicit)
+    if not (hints or params):
+        return
+    args = [fn.values[v] for v, _ in fn.blocks[0].args]
+    slots = fn.locals.keys() | set(args)
+    labels = {}
+    for v, name in fn.values.items():
+        if name in slots:
+            _merge(labels, name, hints.get(v))
+    taken, suffixes = fn.module.unavailable.copy(), Counter()
+    renames = {}
+    if params:
+        for name, hint in zip(args, params, strict=True):
+            renames[name] = _unique(hint, taken, suffixes)
+    for name, hint in labels.items():
+        if hint and name not in renames:
+            renames[name] = _unique(hint, taken, suffixes)
+    fn.values = {v: renames.get(name, name) for v, name in fn.values.items()}
+    fn.locals = {renames.get(name, name): typ for name, typ in fn.locals.items()}
+    fn.local_defs = {renames.get(name, name) for name in fn.local_defs}

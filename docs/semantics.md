@@ -150,7 +150,13 @@ constructor `address` and no other constructor is present.
 
 Explicit parameter names take priority in the function body. Inferred
 names require agreement among uses, including indexed selectors and
-loop counters. Independent values keep distinct names, using numeric
+loop counters. Roles propagate backwards along branch arguments and
+stop at computations and conversions. A shared local inherits a role only
+if all values using the local agree. Hints leave inline expressions intact.
+When a load
+needs its own storage, its proven field or view takes priority over an
+inferred parameter name. Explicit sink and selector names take priority
+over the load source. Independent values keep distinct names, using numeric
 suffixes to avoid collisions with symbols, macros and other locals.
 Use valid C identifiers outside the generated name prefix. Metadata for
 absent functions is permitted so separate units can share a description.
