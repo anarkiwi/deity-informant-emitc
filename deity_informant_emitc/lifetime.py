@@ -273,6 +273,8 @@ def coalesce(fn, reserved):
         members[a].extend(members.pop(b))
         masks[a] |= masks[b]
         clash[slots[a]] |= clash[slots[b]]
+    if not fn.module.options.reuse_temporaries:
+        return {values[v]: values[g] for v, g in leader.items() if v != g}
     colors = defaultdict(list)
     shared = {}
     for v in sorted(members, key=lambda k: -clash[slots[k]].bit_count()):

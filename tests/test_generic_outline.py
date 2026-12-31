@@ -49,7 +49,8 @@ def test_crossing_switch_joins(tmp_path):
     assert sum('"bias"' in loc for loc in result.source_map.values()) == 1
 
 
-def test_nested_arm_live_out(tmp_path):
+@pytest.mark.parametrize("shared", [True, False])
+def test_nested_arm_live_out(tmp_path, shared):
     result = execute(
         tmp_path,
         """
@@ -77,8 +78,12 @@ def test_nested_arm_live_out(tmp_path):
             }
         }
         """,
+        Options(shared_only=shared, reuse_temporaries=False),
     )
-    assert result.pieces["nested"] and "struct " in result.source
+    if shared:
+        assert not result.pieces
+    else:
+        assert result.pieces["nested"] and "struct " in result.source
 
 
 def test_loop_exits_keep_iteration_order(tmp_path):

@@ -102,3 +102,26 @@ Names must be unique C identifiers that do not clash with the module,
 generated identifiers or header macros. Definitions are local to the C
 source and removed after the functions. Source maps use the resulting
 line numbers. No target register map is built into the compiler.
+
+## Record members
+
+With `Options(group_state=True)`, use
+`Semantics(records={"ram": ("rows", ("level", "mode"))})` to lay out
+`ram` as `mlir_state.rows`, an array of two-byte records. Supply the
+same layout in every translation unit. Each record needs a power-of-two
+number of distinct byte fields in storage order. The public writable
+global must be a rank-one `i8` array containing a whole number of records.
+The generated C checks the stride and byte alignment at compile time.
+
+Constant indices and proven shifted byte selectors become field accesses
+such as `mlir_state.rows[i & 127u].mode`. The mask preserves byte overflow
+in the original shift. Other indices access the unsigned character
+representation of the entire array, sharing the same storage.
+
+## Control flow and local names
+
+Set `Options(shared_only=True)` to limit outlining to shared continuations.
+Set `reuse_temporaries=False` to keep unrelated definitions separate, even
+when their lifetimes do not overlap. Edge copies may still coalesce.
+Independent loads of a named view or field inherit its name. For indexed
+address expressions the named base precedes the offset.

@@ -1,5 +1,6 @@
 """Names for proven address constants and physical storage views."""
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 from .expressions import Expr, constant
@@ -11,6 +12,7 @@ class Semantics:
 
     addresses: dict[tuple[str, int], dict[int, str]] = field(default_factory=dict)
     views: dict[tuple[str, int], str] = field(default_factory=dict)
+    records: dict[str, tuple[str, tuple[str, ...]]] = field(default_factory=dict)
 
 
 def address_uses(blocks, semantics):
@@ -41,6 +43,8 @@ def named_operands(fn, op, args):
             if n >= 0 and (name := names.get(n)):
                 fn.module.define(name, f"0x{n:04x}u")
                 args[i] = Expr(name, unsigned=True)
+                if op.name == "arith.addi" and i == 1:
+                    args.reverse()
 
 
 def offsets(fn):
@@ -69,6 +73,11 @@ def offsets(fn):
 
 def access(fn, op, array, indices):
     mod = fn.module
+    if record := mod.semantics.records.get(array):
+        target = f"mlir_state.{record[0]}"
+        if op.record_field is not None:
+            return f"{target}[{indices[0]}].{op.record_field}"
+        return f"((unsigned char *)&{target})[{indices[0]}]"
     target = f"mlir_state.{array}" if array in mod.members else array
     scalar = array in mod.scalars
     key = op.args[-1]
@@ -95,6 +104,7 @@ def updates(fn):
                 or step.name not in ("arith.addi", "arith.subi")
                 or store.name != "memref.store"
                 or load.args != store.args[1:]
+                or load.record_field != store.record_field
             ):
                 continue
             if (
@@ -112,3 +122,38 @@ def updates(fn):
             result[step] = ("++" if inc else "--", store)
             result[store] = None
     return result
+
+
+def name_loads(fn):
+    """Name independent load results after their source view or field."""
+    layout = fn.module.semantics
+    if not (layout.views or layout.records):
+        return
+    owners = Counter(fn.values.values())
+    used = set()
+    suffixes = Counter()
+    for block in fn.blocks:
+        for op in block.ops:
+            if op.name != "memref.load" or len(op.args) != 2:
+                continue
+            key = op.res[0]
+            old = fn.values.get(key)
+            if old not in fn.locals or owners[old] != 1:
+                continue
+            array = fn.values.get(op.args[0])
+            index = fn.forwarded.get(op.args[1], op.args[1])
+            base = fn.offsets.get(index, (0,))[0]
+            label = op.record_field or layout.views.get((array, base))
+            if not label or array in layout.records and not op.record_field:
+                continue
+            stem = f"{fn.module.prefix}load_{label}"
+            name = stem
+            while name in used:
+                suffixes[stem] += 1
+                name = f"{stem}_{suffixes[stem]}"
+            used.add(name)
+            fn.values[key] = name
+            if old in fn.local_defs:
+                fn.local_defs.remove(old)
+                fn.local_defs.add(name)
+            fn.locals[name] = fn.locals.pop(old)
