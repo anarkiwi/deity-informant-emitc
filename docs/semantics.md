@@ -176,3 +176,29 @@ Call operands, proven storage accesses and record indices take precedence.
 A stored unit increment or decrement of the same view or field can supply
 a name such as `next_timer` for its result. Proven row selectors use
 `record_index` when the value has no stronger role.
+
+## Naming across calls
+
+Set `Semantics(flow=Flow(...))` to track roles in a translation unit.
+Use `storage` for authoritative global names, `views` for authoritative
+view names and `origins` for trusted keys of `Semantics.values`.
+For a function writing a value to a fixed destination, use
+`outputs={("put", 0, 1): {4096: "level"}}` to name argument one when
+argument zero equals 4096. Indexed constructors and `sinks` provide
+the corresponding roles for computed destinations and typed helpers.
+
+A load or origin tag supplies a source. A store or output supplies a
+destination. Copies, alternatives, private calls and returns carry this
+information in the applicable direction. Every incoming alternative
+must agree for a source to pass through a merge. A unique source has
+priority over a destination. Conflicting outputs supply no name.
+Specify `weak={("save", 0)}` to allow stronger evidence to replace
+the first parameter hint of `save`. Other explicit parameters keep
+their declared names.
+
+Use `joins` to list functions that assemble two bytes in low and high
+order into a word. Matching `_lo` and `_hi` names supply the word stem
+at each call. In a named update, an addition or subtraction from a value
+of that same role identifies an adjustment. Selecting between adding
+and subtracting the same operand also distinguishes the base from
+the adjustment. These roles affect identifiers only.

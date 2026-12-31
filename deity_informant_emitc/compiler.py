@@ -5,11 +5,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 from math import prod
 
-from . import ir, records
+from . import flow, ir, records
 from .arithmetic import ctype
 from .function import Function
 from .outline import partition
-from .semantics import Semantics
+from .semantics import Semantics, name_locals
 
 _HEADERS = "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <limits.h>\n"
 _KEYWORDS = frozenset("""
@@ -137,6 +137,10 @@ class Module:
             if len(key) not in (2, 3) or not isinstance(key[1], int) or key[1] < 0:
                 raise ValueError(f"invalid sink {key!r}")
             self.check_local(hint)
+        if semantics.flow:
+            for _, address, value in semantics.flow.outputs:
+                if min(address, value) < 0 or address == value:
+                    raise ValueError("invalid output operands")
         bounds = {}
         for array, offset in semantics.views:
             if not isinstance(offset, int) or offset < 0:
@@ -254,6 +258,14 @@ class Module:
         if _symbol(name).startswith(self.prefix):
             raise ValueError(f"conflicting generated name {name!r}")
 
+    def local_role(self, name):
+        """An inferred name may coincide with a reserved C token."""
+        try:
+            self.check_local(name)
+        except ValueError:
+            return None
+        return name
+
     def define(self, name, value, *, indexed=False):
         value = ("(index) " if indexed else " ") + value
         if name in self.definitions:
@@ -323,7 +335,7 @@ class Module:
         if locations:
             self.source_map[len(self.lines) + _HEADERS.count("\n")] = locations
 
-    def result(self):
+    def _functions(self):
         for op, ret in self.functions:
             indices = (
                 records.lower(op.regions[0], self.semantics.records)
@@ -340,7 +352,17 @@ class Module:
             )
             for part, result in units:
                 once = part is not op and calls[part.prop("sym_name")] == 1
-                Function(self, part, result, indices).emit(inline_hint=once)
+                yield Function(self, part, result, indices), once
+
+    def result(self):
+        parts = self._functions()
+        roles = {}
+        if self.semantics.flow:
+            parts = list(parts)
+            roles = flow.resolve([fn for fn, _ in parts], self.semantics)
+        for fn, once in parts:
+            name_locals(fn, fn.record_indices, roles.get(fn))
+            fn.emit(inline_hint=once)
         for name in self.definitions:
             self.write(f"#undef {name}")
         return Result(
