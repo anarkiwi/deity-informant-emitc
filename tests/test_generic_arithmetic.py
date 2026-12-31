@@ -207,3 +207,26 @@ def test_nested_byte_expressions(tmp_path):
     )
     assert " & 0x80u)" in result.source and "!((" not in result.source
     assert " - 7u) & 0x0fu" in result.source
+
+
+@pytest.mark.parametrize("bits", [8, 16])
+def test_guarded_shift(tmp_path, bits):
+    execute(
+        tmp_path,
+        f"""
+    func.func @shift(%x:i{bits}, %n:i{bits}) -> i{bits} {{
+        %width = arith.constant {bits} : i{bits}
+        %zero = arith.constant 0 : i{bits}
+        %ok = arith.cmpi ult, %n, %width : i{bits}
+        %v = arith.shrui %x, %n : i{bits}
+        %result = arith.select %ok, %v, %zero : i{bits}
+        return %result : i{bits}
+    }}
+    """,
+        f"""
+    int main(void) {{
+        for (unsigned i=0; i<=32; i++)
+            assert(shift(UINT{bits}_MAX, i) == (i < {bits} ? UINT{bits}_MAX >> i : 0));
+    }}
+    """,
+    )

@@ -154,7 +154,13 @@ def expression(op, args: list[str], *, converted=False) -> Expr:
     if len(args) == 1:
         return _convert(name, inputs[0], dst, values[0], converted)
     if name == "arith.select" and tuple(inputs) == ("i1", dst, dst):
-        return select(*values)
+        test, yes, no = values
+        if dst in ("i8", "i16") and yes.unsigned != no.unsigned:
+            if yes.op == ">>":
+                yes = cast(ctype(dst), yes)
+            if no.op == ">>":
+                no = cast(ctype(dst), no)
+        return select(test, yes, no)
     if len(args) != 2 or inputs[0] != inputs[1]:
         raise ValueError(f"invalid operands for {name}")
     a, b = values
