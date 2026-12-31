@@ -129,6 +129,10 @@ class Module:
         self.unavailable = self.reserved.union(semantics.views.values())
         for values in semantics.addresses.values():
             self.unavailable.update(values.values())
+        for tag, hint in semantics.values.items():
+            if not isinstance(tag, str) or not tag:
+                raise ValueError(f"invalid value location {tag!r}")
+            self.check_local(hint)
         for key, hint in semantics.sinks.items():
             if len(key) not in (2, 3) or not isinstance(key[1], int) or key[1] < 0:
                 raise ValueError(f"invalid sink {key!r}")
@@ -321,8 +325,11 @@ class Module:
 
     def result(self):
         for op, ret in self.functions:
-            if self.record_declarations:
+            indices = (
                 records.lower(op.regions[0], self.semantics.records)
+                if self.record_declarations
+                else ()
+            )
             units = list(partition(self, op, ret))
             calls = Counter(
                 inst.prop("callee")[1:]
@@ -333,7 +340,7 @@ class Module:
             )
             for part, result in units:
                 once = part is not op and calls[part.prop("sym_name")] == 1
-                Function(self, part, result).emit(inline_hint=once)
+                Function(self, part, result, indices).emit(inline_hint=once)
         for name in self.definitions:
             self.write(f"#undef {name}")
         return Result(

@@ -81,9 +81,10 @@ def _row(source, stride):
 
 
 def lower(blocks, records):
-    """Keep the row as an SSA operand so helpers capture it at its original definition."""
+    """Lower fields to row operands and return the proven selector and row SSA names."""
     defs = {v: op for block in blocks for op in block.ops for v in op.res}
     rows = {}
+    indices = set()
     inserted = defaultdict(list)
     dead = []
     for block in blocks:
@@ -107,11 +108,14 @@ def lower(blocks, records):
                 parts = _row(*key)
                 rows[key] = parts[-1].res[0]
                 inserted[source].extend(parts)
+                indices.update(part.res[0] for part in parts)
+                if source.name == "arith.shli":
+                    indices.add(source.args[0])
             dead.append(index)
             op.args[-1] = rows[key]
             op.record_field = fields[field]
     if not rows:
-        return
+        return indices
     for block in blocks:
         block.ops = [inst for op in block.ops for inst in (op, *inserted.get(op, ()))]
     refs = Counter(arg for block in blocks for op in block.ops for arg in op.args)
@@ -126,3 +130,4 @@ def lower(blocks, records):
         dead.extend(op.args)
     for block in blocks:
         block.ops = [op for op in block.ops if op not in removed]
+    return indices

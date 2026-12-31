@@ -160,3 +160,19 @@ over the load source. Independent values keep distinct names, using numeric
 suffixes to avoid collisions with symbols, macros and other locals.
 Use valid C identifiers outside the generated name prefix. Metadata for
 absent functions is permitted so separate units can share a description.
+
+## Local value roles
+
+Use `Semantics(values={"site:123": "phase"})` to suggest a fallback
+name for a result with `loc("site:123"("original"))`. Keys match the
+outer named location exactly. Use distinct tags across the module when
+results need different roles. The tags survive SSA renumbering and
+outlining. The source map retains the complete original location.
+
+Only single-result operations with existing local storage qualify.
+An inlined expression stays inline and captured parameters keep their
+own names. Shared storage and merged operations require matching roles.
+Call operands, proven storage accesses and record indices take precedence.
+A stored unit increment or decrement of the same view or field can supply
+a name such as `next_timer` for its result. Proven row selectors use
+`record_index` when the value has no stronger role.
