@@ -7,8 +7,8 @@ import pytest
 from deity_informant_emitc import emit, Options
 
 
-def execute(folder, program, driver, options=Options()):
-    result = emit(program, options=options)
+def execute(folder, program, driver, options=Options(), *, semantics=None):
+    result = emit(program, options=options, semantics=semantics)
     (folder / "generated.h").write_text(result.header)
     (folder / "generated.c").write_text(result.source)
     (folder / "driver.c").write_text('#include "generated.h"\n#include <assert.h>\n' + driver)

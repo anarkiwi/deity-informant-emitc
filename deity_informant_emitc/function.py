@@ -3,7 +3,9 @@
 from collections import defaultdict
 
 from .arithmetic import ctype, expression, sign_test
+from . import semantics
 from .control import schedule
+from .expressions import cast, condition, constant, primary, select
 from .tails import common_arms
 from .induction import counted
 from .lifetime import coalesce, constant_arguments, expanded, expressions, forwarded, guarded
@@ -43,7 +45,6 @@ class Function:
         )
         operands = expanded(self.blocks, self.inline, self.forwarded)
         self.operands = operands
-        self.promoted = set()
         self.literals = (
             constant_arguments(self.blocks, self.by_name) if module.options.inline else {}
         )
@@ -95,6 +96,9 @@ class Function:
                 self.local_defs.discard(group)
                 del self.locals[name]
 
+        self.addresses = semantics.address_uses(self.blocks, module.semantics)
+        self.offsets = semantics.offsets(self)
+        self.updates = semantics.updates(self) if self.inline else {}
         self.lines = []
         self.used_labels = set()
         self.conditional = {}
@@ -154,7 +158,8 @@ class Function:
         self.lines.append(("    " * depth + text, origins))
 
     def locations(self, op):
-        return tuple(dict.fromkeys(loc for v in op.args for loc in self.origins.get(v, ())))
+        origins = (loc for v in op.args for loc in self.origins.get(v, ()))
+        return tuple(dict.fromkeys((*origins, *self.shared.get(op, ()))))
 
     def converted(self, op):
         """Can the enclosing C assignment, parameter or return perform this conversion?"""
@@ -162,27 +167,29 @@ class Function:
         if v not in self.inline:
             return True
         if len(self.uses[v]) != 1:
-            return all(u.name == "func.call" for u in self.uses[v])
+            return all(
+                u.name == "func.call"
+                or (
+                    u.name == "arith.andi"
+                    and op.types[1][0] != "index"
+                    and constant(self.values.get(u.args[1])) is not None
+                )
+                for u in self.uses[v]
+            )
         user = self.uses[v][0]
         if user.succs:
             return user.name == "cf.br" or user.args[0] != v
-        if op.name in (
-            "arith.addi",
-            "arith.subi",
-            "arith.muli",
-            "arith.shli",
-            "arith.shrui",
-        ) and user.name in ("arith.addi", "arith.subi", "arith.muli", "arith.shli", "arith.andi"):
+        wrapping = ("arith.addi", "arith.subi", "arith.muli", "arith.shli")
+        if op.name in wrapping or op.name == "arith.trunci":
+            if user.name == "arith.trunci":
+                return True
+            if user.name == "arith.andi" and op.types[1][0] != "index":
+                mask = self.values.get(user.args[1 if user.args[0] == v else 0])
+                return constant(mask) is not None
+        if op.name in wrapping and user.name in wrapping:
             if user.name == "arith.shli" and user.args[1] == v:
                 return False
-            if user.name == "arith.andi" and op.types[1][0] != "index":
-                mask = self.values.get(user.args[1 if user.args[0] == v else 0], "")
-                if mask.rstrip("ul").isdecimal():
-                    return True
-            if user.name in ("arith.addi", "arith.subi", "arith.muli", "arith.shli") and op.types[
-                1
-            ][0] not in ("i1", "i8"):
-                return True
+            return op.types[1][0] not in ("i1", "i8")
         if user.name == "memref.store" and user.args[0] == v:
             return True
         if op.name == "arith.index_castui" and op.types[0][0] in ("i1", "i8", "i16"):
@@ -200,22 +207,26 @@ class Function:
             self.origins[v] = (*self.locations(op), op.where)
             return
         args = [self.values[a] for a in op.args]
-        origins = (*self.locations(op), *self.shared.get(op, ()))
-        if op.name.startswith("arith."):
+        origins = self.locations(op)
+        if self.addresses and op.name in ("func.call", "arith.addi"):
+            semantics.named_operands(self, op, args)
+        if op in self.updates:
+            if not self.updates[op]:
+                return
+            symbol, store = self.updates[op]
+            rhs = symbol + args[0]
+            if op.res[0] in self.inline:
+                self.values[op.res[0]] = rhs
+                self.line(d, rhs + ";", store, (*origins, op.where))
+                return
+            origins = (*origins, store.where)
+        elif op.name.startswith("arith."):
             # C compilers diagnose implicit narrowing of folded constants.
             foldable = all(v in self.foldable for v in op.args)
             if foldable and op.res[0] in self.inline:
                 self.foldable.add(op.res[0])
             converted = not foldable and self.converted(op)
-            promoted = [arg in self.promoted for arg in op.args]
-            if (
-                op.name in ("arith.andi", "arith.ori", "arith.xori")
-                and op.types[1][0] == "i16"
-                and op.res[0] in self.inline
-                and any(a.endswith("u") and a[:-1].isdecimal() for a in args)
-            ):
-                self.promoted.add(op.res[0])
-            rhs = expression(op, args, converted=converted, promoted=promoted)
+            rhs = expression(op, [primary(arg) for arg in args], converted=converted)
             if (
                 op.name == "arith.shli"
                 and op.res[0] in self.inline
@@ -224,13 +235,6 @@ class Function:
                 self.shifts[op.res[0]] = args[0], self.constants[op.args[1]]
             elif op.name == "arith.cmpi":
                 rhs = sign_test(op, self.values, self.constants, self.shifts) or rhs
-            if (
-                converted
-                and op.types[1][0] == "i16"
-                and op.name in ("arith.addi", "arith.subi", "arith.muli", "arith.shli")
-                and op.res[0] in self.inline
-            ):
-                self.promoted.add(op.res[0])
         elif op.name == "func.call":
             rhs = f"{op.prop('callee')[1:]}({', '.join(args)})"
         elif op.name in ("memref.load", "memref.store"):
@@ -245,11 +249,7 @@ class Function:
                 and op.res[0] in self.inline
             ):
                 self.foldable.add(op.res[0])
-            target = f"mlir_state.{array}" if array in self.module.members else array
-            if array in self.module.scalars:
-                rhs = target if op.args[-1] in self.zeros else f"(&{target})[{indices[0]}]"
-            else:
-                rhs = target + "".join(f"[{idx}]" for idx in indices)
+            rhs = semantics.access(self, op, array, indices)
             if store:
                 rhs = f"{rhs} = {args[0]}"
         else:
@@ -336,12 +336,13 @@ class Function:
             typ = next(ctype(t) for v, t in args if self.values.get(v) == dst)
             for edge in edges:
                 src = self.transfers(*edge.value, edge.op).get(dst, dst)
-                choices.append(src if src.isidentifier() else f"({typ})({src})")
+                src = primary(src)
+                choices.append(cast(typ, src) if src.op in ("+", "-", "*", "<<", ">>") else src)
                 origins.extend((*self.locations(edge.op), edge.op.where))
-            condition = self.values[op.args[0]]
+            choice = select(self.values[op.args[0]], choices[0], choices[1])
             self.line(
                 d,
-                f"{dst} = ({condition}) ? ({choices[0]}) : ({choices[1]});",
+                f"{dst} = {choice};",
                 op,
                 tuple(dict.fromkeys(origins)),
             )
@@ -350,9 +351,7 @@ class Function:
             self.used_labels.add(value)
             value = f"goto {self.labels[value]};"
         elif kind == "post":
-            cond = self.values[op.args[0]]
-            if value:
-                cond = f"!({cond})"
+            cond = condition(self.values[op.args[0]], value)
             value = f"}} while ({cond});"
         elif kind == "discard" and not value:
             value = f"(void)({self.values[op.args[0]]});"
@@ -375,27 +374,30 @@ class Function:
                         parts = ["(" + "".join(parts) + ")"]
                     previous = conjunction
                     parts.append(" && " if conjunction != negate else " || ")
-                parts.append(f"!({test})" if positive == negate else f"({test})")
+                term = condition(test, positive == negate)
+                parts.append(f"({term})" if term.op == "?" else term)
                 origins.extend((*self.locations(branch), branch.where))
-            condition = "".join(parts)
+            predicate = "".join(parts)
             if kind == "discard":
-                self.line(d, f"(void)({condition});", origins=tuple(dict.fromkeys(origins)))
+                self.line(d, f"(void)({predicate});", origins=tuple(dict.fromkeys(origins)))
                 return
             if any(block in self.guardable for block, *_ in value[1:]):
                 variable = self.temp("bool")
                 self.local_defs.add(variable)
                 self.line(
-                    d, f"bool {variable} = {condition};", origins=tuple(dict.fromkeys(origins))
+                    d, f"bool {variable} = {predicate};", origins=tuple(dict.fromkeys(origins))
                 )
-                condition = variable
-            self.line(d, f"if ({condition}) {{", origins=tuple(dict.fromkeys(origins)))
+                predicate = variable
+            self.line(d, f"if ({predicate}) {{", origins=tuple(dict.fromkeys(origins)))
             return
         elif kind in ("if", "switch", "unless", "else_if", "else_unless"):
             chained = kind.startswith("else_")
             kind = kind.removeprefix("else_")
             arg = self.values[op.args[0]]
-            arg = f"({arg})"
-            value = f"if (!{arg}) {{" if kind == "unless" else f"{kind} {arg} {{"
+            if kind != "switch":
+                arg = condition(arg, kind == "unless")
+                kind = "if"
+            value = f"{kind} ({arg}) {{"
             if chained:
                 value = "} else " + value
         elif kind in ("case", "case_label"):

@@ -9,6 +9,7 @@ from . import ir
 from .arithmetic import ctype
 from .function import Function
 from .outline import partition
+from .semantics import Semantics
 
 _HEADERS = "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <limits.h>\n"
 _KEYWORDS = frozenset("""
@@ -40,8 +41,7 @@ class Result:
     pieces: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-def _symbol(op):
-    name = op.prop("sym_name")
+def _symbol(name):
     if (
         not re.fullmatch("[A-Za-z][A-Za-z_0-9]*", name)
         or name in _KEYWORDS
@@ -82,7 +82,9 @@ def _array(op, name, scalar, member=False):
 
 
 class Module:
-    def __init__(self, top, options):
+    def __init__(self, top, options, semantics):
+        self.semantics = semantics
+        self.definitions = {}
         self.options = options
         self.lines = [_HEADERS]
         self.header = [_HEADERS]
@@ -100,10 +102,16 @@ class Module:
         for op in ops:
             if op.name not in ("func.func", "memref.global"):
                 raise ValueError(f"unsupported top-level operation {op.name}")
-            names.add(_symbol(op))
+            names.add(_symbol(op.prop("sym_name")))
         self.prefix = "mlir_"
         while any(n.startswith(self.prefix) for n in names):
             self.prefix += "_"
+        self.reserved = names | {"mlir_state", "MLIR_STATE_MEMBERS_DEFINED"}
+        bounds = {}
+        for array, offset in semantics.views:
+            if not isinstance(offset, int) or offset < 0:
+                raise ValueError(f"invalid view of {array} at {offset}")
+            bounds[array] = max(offset, bounds.get(array, 0))
         referenced = set()
         for op in ops:
             name = op.prop("sym_name")
@@ -112,6 +120,10 @@ class Module:
                 scalar = options.scalarize and re.fullmatch(
                     r"memref<1x(i[0-9]+|index)>", op.prop("type")
                 )
+                if name in bounds:
+                    size = re.fullmatch(r"memref<(\d+)x(?:i\d+|index)>", op.prop("type"))
+                    if not size or bounds[name] >= int(size[1]):
+                        raise ValueError(f"invalid view of {name} at {bounds[name]}")
                 if scalar:
                     self.scalars.add(name)
                 member = options.group_state and not private and op.prop("constant") is None
@@ -167,6 +179,20 @@ class Module:
                 for inst in op.regions[0][0].ops
             )
         }
+
+    def define(self, name, value):
+        if name in self.definitions:
+            if self.definitions[name] != value:
+                raise ValueError(f"ambiguous semantic name {name!r}")
+            return
+        if (
+            _symbol(name) in self.reserved
+            or name.startswith(self.prefix)
+            or re.fullmatch(r"(?:block|field)\d+", name)
+        ):
+            raise ValueError(f"conflicting semantic name {name!r}")
+        self.definitions[name] = value
+        self.write(f"#define {name} {value}")
 
     def _state(self, names):
         """One public object with a common member order across compilation units."""
@@ -228,6 +254,8 @@ class Module:
             for part, result in units:
                 once = part is not op and calls[part.prop("sym_name")] == 1
                 Function(self, part, result).emit(inline_hint=once)
+        for name in self.definitions:
+            self.write(f"#undef {name}")
         return Result(
             "\n".join(self.lines) + "\n",
             "\n".join(self.header) + "\n",
@@ -237,6 +265,8 @@ class Module:
         )
 
 
-def emit(module: str, *, options: Options = Options()) -> Result:
+def emit(
+    module: str, *, options: Options = Options(), semantics: Semantics | None = None
+) -> Result:
     """Verify a standard MLIR module and return its C99 implementation and declarations."""
-    return Module(ir.parse(module), options).result()
+    return Module(ir.parse(module), options, semantics or Semantics()).result()

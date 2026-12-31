@@ -132,7 +132,8 @@ def expressions(blocks, uses, aliases, module):
             cheap |= (
                 op.name in ("arith.addi", "arith.subi")
                 and op.args[1] in constants
-                and all(user.name == "func.call" for user in users)
+                and all(user.name in ("func.call", "arith.andi") for user in users)
+                and any(user.name == "func.call" for user in users)
             )
             if value in retained and not (address or cheap):
                 continue

@@ -1,0 +1,114 @@
+"""Names for proven address constants and physical storage views."""
+
+from dataclasses import dataclass, field
+
+from .expressions import Expr, constant
+
+
+@dataclass(frozen=True, slots=True)
+class Semantics:
+    """Optional names keyed by (callee, argument number) and (global, element offset)."""
+
+    addresses: dict[tuple[str, int], dict[int, str]] = field(default_factory=dict)
+    views: dict[tuple[str, int], str] = field(default_factory=dict)
+
+
+def address_uses(blocks, semantics):
+    """Name the literal operand, even when a computed address has other consumers."""
+    if not semantics.addresses:
+        return {}
+    ops = [op for block in blocks for op in block.ops]
+    additions = {op.res[0]: op for op in ops if op.name == "arith.addi"}
+    uses = {}
+    for op in ops:
+        if op.name != "func.call":
+            continue
+        callee = op.prop("callee")[1:]
+        for i, arg in enumerate(op.args):
+            if names := semantics.addresses.get((callee, i)):
+                if arg in additions:
+                    add = additions[arg]
+                    for pos in range(2):
+                        uses[add, pos] = names
+                else:
+                    uses[op, i] = names
+    return uses
+
+
+def named_operands(fn, op, args):
+    for i, value in enumerate(args):
+        if (names := fn.addresses.get((op, i))) and (n := constant(value)) is not None:
+            if n >= 0 and (name := names.get(n)):
+                fn.module.define(name, f"0x{n:04x}u")
+                args[i] = Expr(name, unsigned=True)
+
+
+def offsets(fn):
+    """Factor an inlined, non-wrapping base + unsigned byte index."""
+    if not fn.module.semantics.views:
+        return {}
+    result = {}
+    widened = set()
+    for block in fn.blocks:
+        for op in block.ops:
+            if op.name == "arith.extui" and op.types[0][0] == "i8":
+                widened.add(op.res[0])
+            if op.name != "arith.addi" or op.res[0] not in fn.inline:
+                continue
+            for i, arg in enumerate(op.args):
+                base = constant(fn.values.get(arg))
+                index = op.args[1 - i]
+                if (
+                    base is not None
+                    and index in widened
+                    and base + 255 < 1 << int(op.types[1][0][1:])
+                ):
+                    result[op.res[0]] = base, index
+    return result
+
+
+def access(fn, op, array, indices):
+    mod = fn.module
+    target = f"mlir_state.{array}" if array in mod.members else array
+    scalar = array in mod.scalars
+    key = op.args[-1]
+    if len(indices) == 1:
+        index = fn.forwarded.get(key, key)
+        base, selector = fn.offsets.get(index, (0, key))
+        if name := mod.semantics.views.get((array, base)):
+            mod.define(name, f"({target} + {base})" if base else f"({target})")
+            target = name
+            indices = [fn.values[selector]]
+    if scalar:
+        return target if key in fn.zeros else f"(&{target})[{indices[0]}]"
+    return target + "".join(f"[{idx}]" for idx in indices)
+
+
+def updates(fn):
+    """Fuse adjacent load, unit step and store with identical SSA subscripts."""
+    result = {}
+    for block in fn.blocks:
+        ops = block.ops
+        for load, step, store in zip(ops, ops[1:], ops[2:]):
+            if (
+                load.name != "memref.load"
+                or step.name not in ("arith.addi", "arith.subi")
+                or store.name != "memref.store"
+                or load.args != store.args[1:]
+            ):
+                continue
+            if (
+                load.res[0] not in fn.inline
+                or fn.uses[load.res[0]] != [step]
+                or step.args[0] != load.res[0]
+                or step.res[0] != store.args[0]
+                or step.types[1][0] in ("index", "i1")
+            ):
+                continue
+            delta = constant(fn.values.get(step.args[1]))
+            if delta not in (1, (1 << int(step.types[1][0][1:])) - 1):
+                continue
+            inc = (step.name == "arith.addi") == (delta == 1)
+            result[step] = ("++" if inc else "--", store)
+            result[store] = None
+    return result

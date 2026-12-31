@@ -148,6 +148,44 @@ def _chains(blocks, incoming):
             block.ops[-1:] = child.ops
 
 
+def _switch_arguments(term, constants, origins):
+    """Share edges that pass the selector as a case-specific literal."""
+    selector = term.args[0]
+    types = term.types[0]
+    modulus = 1 << int(types[0][1:])
+    edges = term.edges()
+    # Preserve literals common to several labels in the same argument position.
+    uses = Counter(
+        (dest, slot, term.args[i]) for dest, indices, _ in edges for slot, i in enumerate(indices)
+    )
+    groups = {}
+    for dest, indices, case in edges:
+        values = []
+        for slot, i in enumerate(indices):
+            arg = term.args[i]
+            if (
+                case is not None
+                and types[i] == types[0]
+                and arg in constants
+                and uses[dest, slot, arg] == 1
+                and constants[arg].int_prop("value") % modulus == case % modulus
+            ):
+                arg = selector
+            values.append(arg)
+        groups.setdefault((dest, tuple(values)), []).append(indices)
+    locations = []
+    for (_, values), arms in groups.items():
+        if len(arms) < 2:
+            continue
+        for arm in arms:
+            for i, value in zip(arm, values, strict=True):
+                if value != term.args[i]:
+                    locations.append(constants[term.args[i]].where)
+                    term.args[i] = value
+    if locations:
+        origins[term] = tuple(locations)
+
+
 def common_arms(blocks):
     """Factor before expression sinking so moved effects retain load dependencies."""
     incoming = Counter(t for block in blocks.values() for t in block.ops[-1].succs)
@@ -159,6 +197,8 @@ def common_arms(blocks):
     aliases = _predicate_values(blocks, incoming, constants)
     for block in list(blocks.values()):
         term = block.ops[-1]
+        if term.name == "cf.switch":
+            _switch_arguments(term, constants, origins)
         if term.name != "cf.cond_br" or any(incoming[t] != 1 for t in term.succs):
             continue
         left, right = (blocks[t] for t in term.succs)

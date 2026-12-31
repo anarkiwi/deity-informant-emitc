@@ -1,5 +1,7 @@
 """Side-effect-free scalar MLIR integer expressions for C99."""
 
+from .expressions import Expr, binary, cast, constant, primary, select
+
 _WIDTH = {f"i{n}": n for n in (1, 8, 16, 32, 64)}
 _TYPES = {typ: f"uint{n}_t" for typ, n in _WIDTH.items()} | {"i1": "bool", "index": "size_t"}
 _BINARY = {
@@ -23,18 +25,27 @@ def ctype(typ: str) -> str:
 
 def _cast(typ, value, converted=False):
     if typ == "i1":
-        return f"((bool)(({value}) & 1u))"
-    return value if converted else f"(({ctype(typ)})({value}))"
+        return binary("&", value, Expr("1u", unsigned=True))
+    return value if converted else cast(ctype(typ), value)
 
 
 def _promote(typ, value):
     """Force unsigned evaluation before operations that may overflow a promoted int."""
-    target = "unsigned" if typ in ("i1", "i8", "i16") else "uintmax_t"
-    return f"({target}){value}"
+    if typ in ("i1", "i8", "i16"):
+        return value if value.unsigned else cast("unsigned", value)
+    return cast("uintmax_t", value)
+
+
+def _literal(typ, value, *, mask=False):
+    suffix = {"i32": "ul", "i64": "ull"}.get(typ, "u")
+    text = f"0x{value:02x}" if mask else str(value)
+    return Expr(text + suffix, literal=value, unsigned=True)
 
 
 def _sign(typ):
-    return "(SIZE_MAX ^ (SIZE_MAX >> 1))" if typ == "index" else f"{1 << (_WIDTH[typ] - 1)}u"
+    if typ == "index":
+        return Expr("(SIZE_MAX ^ (SIZE_MAX >> 1))")
+    return _literal(typ, 1 << (_WIDTH[typ] - 1), mask=True)
 
 
 def _compare(pred, typ, a, b):
@@ -42,8 +53,8 @@ def _compare(pred, typ, a, b):
         raise ValueError(f"invalid integer comparison predicate {pred}")
     if 2 <= pred <= 5:
         sign = _sign(typ)
-        a, b = f"({a} ^ {sign})", f"({b} ^ {sign})"
-    return f"{a} {_PREDICATE[pred]} {b}"
+        a, b = binary("^", a, sign), binary("^", b, sign)
+    return binary(_PREDICATE[pred], a, b)
 
 
 def _convert(name, src, dst, value, converted):
@@ -57,26 +68,60 @@ def _convert(name, src, dst, value, converted):
         valid = name in ("arith.extsi", "arith.extui") and _WIDTH[src] < _WIDTH[dst]
     if not valid:
         raise ValueError(f"invalid integer conversion {name} from {src} to {dst}")
+    if name == "arith.extui" and dst in ("i8", "i16"):
+        return value
     if name in ("arith.extsi", "arith.index_cast"):
         sign = _sign(src)
-        value = f"({_promote(dst, value)} ^ {sign}) - {sign}"
+        value = binary("-", binary("^", _promote(dst, value), sign), sign)
     return _cast(dst, value, converted)
 
 
-def _shift(name, typ, value, count, promoted):
+def _shift(name, typ, value, count):
     # Oversized shifts produce poison in MLIR. Keep speculative C evaluation defined.
-    if typ != "index" and count.strip("()").rstrip("ul").isdecimal():
-        count = str(int(count.strip("()").rstrip("ul")) % _WIDTH[typ])
-    elif typ == "index":
-        count = f"({count} % (sizeof(size_t) * CHAR_BIT))"
+    if typ == "index":
+        count = binary("%", count, Expr("(sizeof(size_t) * CHAR_BIT)"))
+    elif constant(count) is not None:
+        count = Expr(str(constant(count) % _WIDTH[typ]))
     else:
-        count = f"({count} & {_WIDTH[typ] - 1}u)"
+        count = binary("&", count, _literal(typ, _WIDTH[typ] - 1))
     if name == "arith.shrsi":
         sign = _sign(typ)
-        return f"(({value} ^ {sign}) >> {count}) - ({sign} >> {count})"
+        shifted = binary(">>", binary("^", value, sign), count)
+        return binary("-", shifted, binary(">>", sign, count))
     if name == "arith.shli":
-        return f"{value if promoted else _promote(typ, value)} << {count}"
-    return f"{value} >> {count}"
+        return binary("<<", _promote(typ, value), count)
+    return binary(">>", value, count)
+
+
+def _arithmetic(op, typ, a, b):
+    if op in ("&", "|", "^"):
+        if typ not in ("i1", "index"):
+            if constant(a) is not None:
+                a = _literal(typ, constant(a), mask=True)
+            if constant(b) is not None:
+                b = _literal(typ, constant(b), mask=True)
+        return binary(op, a, b)
+    if typ not in ("index", "i1") and op in ("+", "-"):
+        if op == "+" and constant(a) is not None and constant(b) is None:
+            a, b = b, a
+        modulus = 1 << _WIDTH[typ]
+        if constant(b) is not None and constant(b) > modulus // 2:
+            op = "-" if op == "+" else "+"
+            b = _literal(typ, modulus - constant(b))
+    if op == "*" or typ not in ("i1", "i8"):
+        if typ not in ("i1", "i8", "i16") or not b.unsigned:
+            a = _promote(typ, a)
+    return binary(op, a, b)
+
+
+def _operand(value):
+    """Group opaque C fragments supplied by standalone callers."""
+    if isinstance(value, Expr) or value.isidentifier():
+        return primary(value)
+    digits = value.rstrip("ul")
+    if digits.isdecimal():
+        return Expr(value, literal=int(digits), unsigned="u" in value)
+    return Expr(f"({value})")
 
 
 def _property(op, key):
@@ -85,7 +130,7 @@ def _property(op, key):
     return op.int_prop(key)
 
 
-def expression(op, args: list[str], *, converted=False, promoted=()) -> str:
+def expression(op, args: list[str], *, converted=False) -> Expr:
     """Lower typed operands. Min/max reuse operands and shrsi reuses its count."""
     inputs, outputs = op.types
     if len(outputs) != 1 or len(inputs) != len(args):
@@ -94,26 +139,22 @@ def expression(op, args: list[str], *, converted=False, promoted=()) -> str:
     ctype(dst)
     for typ in inputs:
         ctype(typ)
-    values = [x if x.isidentifier() or x.rstrip("ul").isdecimal() else f"({x})" for x in args]
+    values = [_operand(x) for x in args]
     name = op.name
     if name == "arith.constant" and not args:
         value = _property(op, "value")
         if dst == "index":
-            return _cast(dst, f"-(uintmax_t){-value}u" if value < 0 else f"{value}u")
+            result = cast("size_t", Expr(f"-(uintmax_t){-value}u" if value < 0 else f"{value}u"))
+            result.literal = value
+            return result
         value %= 1 << _WIDTH[dst]
         if dst == "i1":
-            return "true" if value else "false"
-        suffix = {"i32": "ul", "i64": "ull"}.get(dst, "u")
-        return f"{value}{suffix}"
+            return Expr("true" if value else "false", literal=value)
+        return _literal(dst, value)
     if len(args) == 1:
         return _convert(name, inputs[0], dst, values[0], converted)
     if name == "arith.select" and tuple(inputs) == ("i1", dst, dst):
-        cond, yes, no = values
-        if dst != "i1" and args[2] in ("0u", "0ul", "0ull") and args[1].rstrip("ul").isdecimal():
-            return f"({cond} * {args[1]})"
-        if dst != "i1" and args[1] in ("0u", "0ul", "0ull") and args[2].rstrip("ul").isdecimal():
-            return f"(!{cond} * {args[2]})"
-        return f"({cond} ? {yes} : {no})"
+        return select(*values)
     if len(args) != 2 or inputs[0] != inputs[1]:
         raise ValueError(f"invalid operands for {name}")
     a, b = values
@@ -122,20 +163,18 @@ def expression(op, args: list[str], *, converted=False, promoted=()) -> str:
     if inputs[0] != dst:
         raise ValueError(f"invalid result type for {name}")
     if name in _BINARY:
-        opchar = _BINARY[name]
-        if opchar in ("&", "|", "^"):
-            return f"({a} {opchar} {b})"
-        if opchar == "*" or dst not in ("i1", "i8"):
-            if not any(promoted) and not (
-                dst in ("i8", "i16") and any(x.endswith("u") and x[:-1].isdecimal() for x in (a, b))
-            ):
-                a = _promote(dst, a)
-        return _cast(dst, f"{a} {opchar} {b}", converted)
+        result = _arithmetic(_BINARY[name], dst, a, b)
+        return (
+            result
+            if name in ("arith.andi", "arith.ori", "arith.xori")
+            else _cast(dst, result, converted)
+        )
     if name in _MINMAX:
         test = _compare(_MINMAX[name], dst, a, b)
-        return f"({test} ? {a} : {b})"
+        return select(test, a, b)
     if name in ("arith.shli", "arith.shrui", "arith.shrsi"):
-        return _cast(dst, _shift(name, dst, a, b, promoted and promoted[0]), converted)
+        shifted = _shift(name, dst, a, b)
+        return shifted if name == "arith.shrui" else _cast(dst, shifted, converted)
     raise ValueError(f"unsupported integer operation {name}")
 
 
@@ -157,4 +196,6 @@ def sign_test(op, values, constants, shifts):
         return None
     mask = 1 << (width - 1 - shift)
     test = "!=" if pred in (2, 3) else "=="
-    return f"((({operand}) & {mask}u) {test} 0u)"
+    typ = op.types[0][0]
+    masked = binary("&", primary(operand), _literal(typ, mask, mask=True))
+    return binary(test, masked, _literal(typ, 0))

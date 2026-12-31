@@ -522,7 +522,7 @@ def test_shifted_sign(tmp_path, comparison, limit, shift, expected):
         """,
     )
     if mask:
-        assert f"& {mask}u" in result.source
+        assert f"& 0x{mask:02x}u" in result.source
 
 
 def test_single_copy_selection(tmp_path):

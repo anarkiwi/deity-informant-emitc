@@ -168,6 +168,13 @@ def _split(blocks, target, name, capture):
     outputs = next((b.ops[-1].types[0] for b in body if b.ops[-1].name == "func.return"), None)
     if outputs is None:
         return None
+    if (
+        len(first.ops) == 2
+        and first.ops[0].name == "func.call"
+        and first.ops[1].name == "func.return"
+        and first.ops[0].res == first.ops[1].args
+    ):
+        return None
     loop = any(target in b.ops[-1].succs for b in body)
     if loop:
         if first.args:
@@ -175,7 +182,17 @@ def _split(blocks, target, name, capture):
         pre = Block(f"{target}.entry")
         pre.ops = [Op("cf.br", [], [], "", [], ([], []), pre, succs=[target])]
         body.insert(0, pre)
-    inputs = capture(body, owner)
+    direct = first.ops[-1].name == "func.return" and all(
+        op.name == "arith.constant" for op in first.ops[:-1]
+    )
+    if direct:
+        # Literal operands must dominate every copy of the return.
+        for op in first.ops[:-1]:
+            op.parent = owner[0]
+        owner[0].ops[:0] = first.ops[:-1]
+        inputs = []
+    else:
+        inputs = capture(body, owner)
     # Keep a branching predicate at its join so paths converge before the call.
     if not loop and outputs == ["i1"] and not first.args and len(body) > 1:
         site = Block(target)
@@ -195,7 +212,6 @@ def _split(blocks, target, name, capture):
         for dst, indices, _ in b.ops[-1].edges()
         if dst == target
     }
-    direct = len(first.ops) == 1 and first.ops[0].name == "func.return"
 
     def make(term, args):
         source = term.parent
@@ -207,7 +223,7 @@ def _split(blocks, target, name, capture):
         block = Block(f"{target}.tail.{len(sites)}")
         if direct:
             values = {var: arg for (var, _), arg in zip(first.args, args, strict=True)}
-            end = first.ops[0]
+            end = first.ops[-1]
             block.ops.append(replace(end, parent=block, args=[values.get(v, v) for v in end.args]))
         else:
             actuals = [(v, t) for v, (_, t) in zip(args, first.args, strict=True)]
@@ -248,9 +264,10 @@ def _region(blocks, target, members):
 
 def _boolean_exit(name, flag, where):
     end = Block(name)
+    result = f"{name}.done"
     end.ops = [
-        Op("arith.constant", ["done"], [], f"value = {flag}", [], ([], ["i1"]), end, where=where),
-        Op("func.return", [], ["done"], "", [], (["i1"], []), end, where=where),
+        Op("arith.constant", [result], [], f"value = {flag}", [], ([], ["i1"]), end, where=where),
+        Op("func.return", [], [result], "", [], (["i1"], []), end, where=where),
     ]
     return end
 
@@ -264,35 +281,37 @@ def _counts(blocks, members):
     return controls, effects
 
 
-def _arms(blocks, early=False):
+def _arms(blocks):
     """Visit nested single-entry arms inside out, without crossing loop headers."""
     entry = blocks[0].name
     graph, dom, frontier = _dominance(blocks)
     tree = nx.DiGraph((parent, n) for n, parent in dom.items() if n != entry)
     if not tree:
         return
+    cyclic = {
+        n
+        for component in nx.strongly_connected_components(graph)
+        if len(component) > 1
+        for n in component
+    }
     for node in nx.dfs_postorder_nodes(tree, entry):
         if node == entry or not graph.has_edge(dom[node], node):
             continue
         iteration = node in frontier[node]
         switch = graph.out_degree(dom[node]) > 2
         if not iteration and (
-            graph.in_degree(node) != 1
-            or graph.out_degree(dom[node]) < 2
-            or graph[node].keys() & graph[dom[node]].keys()
+            graph.out_degree(dom[node]) < 2 or graph[node].keys() & graph[dom[node]].keys()
         ):
             continue
         exits = frontier[node] - {node}
-        if early:
-            if iteration or len(exits) != 2 or not any(graph.out_degree(e) for e in exits):
-                continue
+        if not iteration and node in cyclic and len(exits) == 2:
             if any(b.args for b in blocks if b.name in exits):
                 continue
             members = nx.descendants(tree, node) | {node}
             if all(graph.out_degree(m) for m in members):
                 yield (node, members, sorted(exits)), _fork, switch
             continue
-        if len(exits) != 1:
+        if len(exits) != 1 or (not iteration and graph.in_degree(node) != 1):
             continue
         (exit_,) = exits
         if not graph.out_degree(exit_) and graph.in_degree(exit_) == 1:
@@ -417,21 +436,15 @@ def partition(module, op, ret):
 
         arms = []
         for region, split, switch in _arms(blocks):
-            if split is _arm:
+            if split in (_arm, _fork):
                 _, members, _ = region
                 controls, effects = _counts(blocks, members)
-                if controls < 2 and not ((switch or controls) and effects > 1):
+                if controls < 2 and (split is _fork or not ((switch or controls) and effects > 1)):
                     continue
             arm = split(blocks, region, next_name(), capture)
             if arm:
                 body, outputs = arm
                 unit = helper(body)
-                if split is _iteration:
-                    for reg, cut, _ in _arms(body, early=True):
-                        if sum(len(b.ops[-1].succs) > 1 for b in body if b.name in reg[1]) < 2:
-                            continue
-                        sub, vals = cut(body, reg, next_name(), capture)
-                        arms.append((helper(sub), module.return_type(tuple(vals))))
                 arms.append((unit, module.return_type(tuple(outputs))))
         units = []
         for func, result in [*arms, (op, ret)]:

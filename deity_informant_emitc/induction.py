@@ -105,7 +105,10 @@ def _match(actions, bounds, defs, incoming, fn):
     if any(kind == "goto" and fn.by_name[target] in blocks for _, kind, target, _ in actions):
         return None
     first, stride = trip
-    line = f"for ({ctype(typ)} {var} = {first}u; {var} <= {first}u; {var} -= {stride}u) {{"
+    if stride == 1:
+        line = f"for ({ctype(typ)} {var} = {first + 1}u; {var}-- > 0u;) {{"
+    else:
+        line = f"for ({ctype(typ)} {var} = {first}u; {var} <= {first}u; {var} -= {stride}u) {{"
     locations = tuple(
         op.where for op in (initial, *constants, step, cmp, latch, exit_action[3]) if op
     )
