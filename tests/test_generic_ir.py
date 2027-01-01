@@ -98,5 +98,5 @@ def test_unconsumed(monkeypatch):
         )
 
     monkeypatch.setattr(ir.subprocess, "run", extra)
-    with pytest.raises(ValueError, match="single MLIR module"):
+    with pytest.raises(ValueError, match="multiple top-level operations"):
         ir.parse("module {}")
