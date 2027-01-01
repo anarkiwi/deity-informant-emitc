@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deity-informant-emitc"
-version = "0.2.11"
+version = "0.2.12"
 description = "Emit standalone C99 from integer and control-flow MLIR"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -15,7 +15,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Software Development :: Compilers",
 ]
-dependencies = ["networkx"]
+dependencies = ["llvm-irbridge>=0.1.0,<0.2", "networkx"]
 
 [project.scripts]
 deity-informant-emitc = "deity_informant_emitc.__main__:main"
