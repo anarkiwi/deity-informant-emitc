@@ -1,10 +1,8 @@
 """Validate the integer and control-flow subset supported by the C backend."""
 
 from dataclasses import dataclass, field
-import re
-import subprocess
 
-from llvm_irbridge import PRINT, execute, ir
+from llvm_irbridge import ir
 from llvm_irbridge.ir import Block, type_list
 
 __all__ = ["Block", "Op", "parse", "type_list"]
@@ -42,8 +40,10 @@ def _check(op):
             continue
         if key not in allowed:
             raise ValueError(f"unsupported property {key} on {op.name}")
-        if key in ("arg_attrs", "res_attrs") and not re.fullmatch(
-            r"\[(?:\{(?:llvm\.zeroext)?\}(?:, )?)*\]", value
+        if key in ("arg_attrs", "res_attrs") and not (
+            value.startswith("[")
+            and value.endswith("]")
+            and {"{}", "{llvm.zeroext}"}.issuperset(type_list(value[1:-1]))
         ):
             raise ValueError(f"unsupported {key} on {op.name}")
         if key == "sym_visibility" and value not in ("private", "public"):
@@ -70,11 +70,7 @@ def parse(text: str) -> Op:
     """Verify assembly, then import one module containing flat function bodies."""
     if not text.strip():
         raise ValueError("empty MLIR input")
-    try:
-        assembly = execute(["mlir-opt", *PRINT], text).stdout
-    except subprocess.CalledProcessError as error:
-        raise ValueError(error.stderr.strip()) from error
-    top = ir.parse(assembly, op_type=Op)
+    top = ir.parse(text, op_type=Op, module=True, unregistered=False)
     if top.name != "builtin.module" or not top.regions or len(top.regions[0]) != 1:
         raise ValueError("expected a single MLIR module")
     _validate(top)

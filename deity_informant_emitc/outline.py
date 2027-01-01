@@ -300,7 +300,8 @@ def _arms(blocks):
         iteration = node in frontier[node]
         switch = graph.out_degree(dom[node]) > 2
         if not iteration and (
-            graph.out_degree(dom[node]) < 2 or graph[node].keys() & graph[dom[node]].keys()
+            graph.out_degree(dom[node]) < 2
+            or any(graph.has_edge(dom[node], s) for s in graph[node])
         ):
             continue
         exits = frontier[node] - {node}
