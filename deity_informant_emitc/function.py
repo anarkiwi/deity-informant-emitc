@@ -33,6 +33,7 @@ class Function:
         self.shifts = {}
         self.name = op.prop("sym_name")
         literals = {o.res[0]: o for b in self.blocks for o in b.ops if o.name == "arith.constant"}
+        extensions = {o.res[0]: o for b in self.blocks for o in b.ops if o.name == "arith.extui"}
         self.literals = (
             constant_arguments(self.blocks, self.by_name, literals) if module.options.inline else {}
         )
@@ -43,7 +44,7 @@ class Function:
         for b in self.blocks:
             for inst in b.ops:
                 if inst.name == "arith.cmpi":
-                    fold_bounds(inst, literals)
+                    fold_bounds(inst, literals, extensions)
                 if (
                     module.indexed
                     and inst.name == "func.call"

@@ -274,3 +274,39 @@ def test_unsigned_endpoint_comparisons(tmp_path):
         """,
     )
     assert "observe(" in result.source and " < 0u" not in result.source
+
+
+def test_zero_extension_bounds(tmp_path):
+    result = execute(
+        tmp_path,
+        """
+        func.func private @observe(i8) -> i8
+        func.func @bounds(%arg: i8) -> i1 {
+            %x = func.call @observe(%arg) : (i8) -> i8
+            %wide = arith.extui %x : i8 to i16
+            %wider = arith.extui %wide : i16 to i32
+            %limit = arith.constant 255 : i16
+            %past = arith.constant 256 : i32
+            %negative = arith.constant -2 : i16
+            %a = arith.cmpi ugt, %wide, %limit : i16
+            %b = arith.cmpi ule, %past, %wider : i32
+            %c = arith.cmpi uge, %wide, %negative : i16
+            %d = arith.cmpi ult, %wide, %limit : i16
+            %e = arith.ori %a, %b : i1
+            %f = arith.ori %c, %d : i1
+            %g = arith.ori %e, %f : i1
+            return %g : i1
+        }
+        """,
+        """
+        static unsigned calls;
+        uint8_t observe(uint8_t value) { ++calls; return value; }
+        int main(void) {
+            for (unsigned i = 0; i < 256; ++i)
+                assert(bounds(i) == (i < 255));
+            assert(calls == 256);
+            return 0;
+        }
+        """,
+    )
+    assert " > 255u" not in result.source
