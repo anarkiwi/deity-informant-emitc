@@ -1,7 +1,7 @@
 # Development
 
 Use Linux with Python 3.12 or later, GCC with UBSan, Clang 22, LLVM 22,
-`mlir-opt` and `mlir-translate` on PATH. The Dockerfile builds the distribution
+`irbridge-read`, `mlir-opt` and `mlir-translate` on PATH. The Dockerfile builds the distribution
 and runs the tests against the installed wheel.
 
 ```sh

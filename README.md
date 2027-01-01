@@ -1,6 +1,6 @@
 # deity-informant-emitc
 
-Compile integer MLIR with explicit control flow to C99. Python 3.12 or later on Linux and LLVM 22's `mlir-opt` on PATH are required.
+Compile integer MLIR with explicit control flow to C99. Python 3.12 or later on Linux and `irbridge-read` on PATH, [built against LLVM 22](https://github.com/anarkiwi/llvm-irbridge/blob/main/docs/toolchains.md#the-reader), are required.
 
 ```sh
 pip install deity-informant-emitc

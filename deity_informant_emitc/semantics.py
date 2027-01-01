@@ -2,7 +2,6 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-import re
 
 from .expressions import Expr, constant
 
@@ -228,15 +227,22 @@ def updates(fn):
     return result
 
 
-_TAG = re.compile(r'^"((?:[^"\\]|\\.)+)"(?=\(|$)')
+def _tag(where):
+    """The printed name of a name location, None for any other location."""
+    if not where.startswith('"'):
+        return None
+    end = 1
+    while where[end] != '"':
+        end += 2 if where[end] == "\\" else 1
+    return where[1:end] if end > 1 and where[end + 1 : end + 2] in ("", "(") else None
 
 
 def origin(fn, op, allowed=None):
     """Return the common semantic role of a result shared by one or more sites."""
 
     def role(where):
-        if (match := _TAG.match(where)) and (allowed is None or match[1] in allowed):
-            return fn.module.semantics.values.get(match[1])
+        if (tag := _tag(where)) and (allowed is None or tag in allowed):
+            return fn.module.semantics.values.get(tag)
         return None
 
     name = role(op.where)

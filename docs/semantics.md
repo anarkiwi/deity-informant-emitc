@@ -1,7 +1,7 @@
 # Compiler contract
 
 `emit(module, *, options=Options(), semantics=None)` accepts a string containing one MLIR module. It
-runs LLVM 22's `mlir-opt` for verification and generic printing. The module
+verifies and parses it with LLVM 22 through `irbridge-read`. The module
 declares every global, initializer, function, and external effect. A caller
 supplies ordinary definitions for external symbols when linking the C program.
 

@@ -89,14 +89,3 @@ def test_branch_positions():
 def test_rejected(bad):
     with pytest.raises(ValueError):
         ir.parse(bad)
-
-
-def test_unconsumed(monkeypatch):
-    def extra(*args, **_kwargs):
-        return ir.subprocess.CompletedProcess(
-            args, 0, stdout='"builtin.module"() ({\n^bb0:\n}) : () -> () loc(unknown)\nextra\n'
-        )
-
-    monkeypatch.setattr(ir.subprocess, "run", extra)
-    with pytest.raises(ValueError, match="multiple top-level operations"):
-        ir.parse("module {}")

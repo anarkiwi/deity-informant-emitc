@@ -1,6 +1,5 @@
 """C declarations, data definitions and module-level emission."""
 
-import re
 from collections import Counter
 from dataclasses import dataclass, field
 from math import prod
@@ -44,28 +43,55 @@ class Result:
     pieces: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
+_LIMITS = (
+    "CHAR SCHAR UCHAR SHRT USHRT LONG ULONG LLONG ULLONG PTRDIFF SIG_ATOMIC WCHAR WINT".split()
+)
+#: The names <limits.h> and <stdint.h> define, but for those starting with INT and UINT.
+_LIBRARY = {
+    "SIZE_MAX",
+    *(f"{name}_{end}" for name in _LIMITS for end in ("MIN", "MAX")),
+    *(
+        f"{sign}int{kind}{width}_t"
+        for sign in ("", "u")
+        for kind in ("", "_fast", "_least")
+        for width in ("8", "16", "32", "64", "ptr", "max")
+    ),
+}
+
+
+def _reserved(name):
+    """Whether C or its standard headers may define ``name``."""
+    macro = name.startswith(("INT", "UINT")) and name not in ("INT", "UINT")
+    return macro or name.startswith("_") or name in _KEYWORDS | _LIBRARY
+
+
 def _symbol(name):
-    if (
-        not isinstance(name, str)
-        or not re.fullmatch("[A-Za-z][A-Za-z_0-9]*", name)
-        or name in _KEYWORDS
-        or re.fullmatch(
-            r"(?:S?CHAR|UCHAR|U?SHRT|U?LONG|U?LLONG|PTRDIFF|SIG_ATOMIC|WCHAR|WINT)_(?:MIN|MAX)",
-            name,
-        )
-        or re.fullmatch(r"u?int(?:_fast|_least)?(?:8|16|32|64|ptr|max)_t|U?INT\w+|SIZE_MAX", name)
-    ):
+    if not isinstance(name, str) or not (name.isascii() and name.isidentifier()) or _reserved(name):
         raise ValueError(f"unsupported C symbol {name!r}")
     return name
 
 
+def _memref(typ):
+    """The dimensions and element type of a dense static memref, None for another type."""
+    if not (typ.startswith("memref<") and typ.endswith(">")):
+        return None
+    dims, element = [], typ[7:-1]
+    while element[:1].isdecimal():
+        size, _, element = element.partition("x")
+        if not size.isdecimal() or size.startswith("0"):
+            return None
+        dims.append(int(size))
+    if not dims or element != "index" and not (element[:1] == "i" and element[1:].isdecimal()):
+        return None
+    return dims, element
+
+
 def _array(op, name, scalar, member=False, record=None):
     typ = op.prop("type")
-    match = re.fullmatch(r"memref<((?:[1-9][0-9]*x)+)(i[0-9]+|index)>", typ)
-    if not match:
+    shape = _memref(typ)
+    if not shape:
         raise ValueError(f"expected dense static memref, got {typ}")
-    shape, element = match.groups()
-    dims = list(map(int, shape[:-1].split("x")))
+    dims, element = shape
     value = op.prop("initial_value")
     bounds = [] if scalar else (dims if member or value is not None else ["", *dims[1:]])
     decl = ctype(element) + " " + name + "".join(f"[{d}]" for d in bounds)
@@ -161,12 +187,10 @@ class Module:
                 self.indexed[name] = semantics.indexed[name]
                 continue
             if op.name == "memref.global":
-                scalar = options.scalarize and re.fullmatch(
-                    r"memref<1x(i[0-9]+|index)>", op.prop("type")
-                )
+                shape = _memref(op.prop("type"))
+                scalar = options.scalarize and shape and shape[0] == [1]
                 if name in bounds:
-                    size = re.fullmatch(r"memref<(\d+)x(?:i\d+|index)>", op.prop("type"))
-                    if not size or bounds[name] >= int(size[1]):
+                    if not shape or len(shape[0]) != 1 or bounds[name] >= shape[0][0]:
                         raise ValueError(f"invalid view of {name} at {bounds[name]}")
                 record = semantics.records.get(name)
                 if record is not None:
@@ -275,7 +299,7 @@ class Module:
         if (
             _symbol(name) in self.reserved
             or name.startswith(self.prefix)
-            or re.fullmatch(r"(?:block|field)\d+", name)
+            or (name.startswith(("block", "field")) and name[5:].isdecimal())
         ):
             raise ValueError(f"conflicting semantic name {name!r}")
         self.definitions[name] = value
