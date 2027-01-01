@@ -48,7 +48,20 @@ def _sign(typ):
     return _literal(typ, 1 << (_WIDTH[typ] - 1), mask=True)
 
 
-def fold_bounds(op, literals):
+def _outside(literal, typ, other, extensions, *, strict):
+    """Whether a literal exceeds the other operand's unsigned upper bound."""
+    value = literal.int_prop("value")
+    if typ == "index":
+        return not strict and value == -1
+    value &= (1 << _WIDTH[typ]) - 1
+    while other in extensions:
+        ext = extensions[other]
+        typ, other = ext.types[0][0], ext.args[0]
+    maximum = (1 << _WIDTH[typ]) - 1
+    return value > maximum if strict else value >= maximum
+
+
+def fold_bounds(op, literals, extensions):
     """Resolve unsigned comparisons at type limits before scheduling operand uses."""
     pred = op.int_prop("predicate")
     if pred not in (6, 7, 8, 9):
@@ -57,17 +70,20 @@ def fold_bounds(op, literals):
     a, b = op.args if pred in (6, 9) else reversed(op.args)
     typ = op.types[0][0]
     ctype(typ)
-    maximum = -1 if typ == "index" else (1 << _WIDTH[typ]) - 1
+    result = pred in (7, 9)
     if b in literals and literals[b].int_prop("value") == 0:
         bound = literals[b]
-    elif a in literals and literals[a].int_prop("value") in (-1, maximum):
+    elif a in literals and _outside(literals[a], typ, b, extensions, strict=False):
         bound = literals[a]
+    elif b in literals and _outside(literals[b], typ, a, extensions, strict=True):
+        bound = literals[b]
+        result = not result
     else:
         return
     op.record_origins += (bound.where,)
     op.name = "arith.constant"
     op.args = []
-    op.props = "value = " + ("true" if pred in (7, 9) else "false")
+    op.props = "value = " + ("true" if result else "false")
     op.types = ((), ("i1",))
 
 
