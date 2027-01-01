@@ -387,9 +387,8 @@ def guarded(blocks, inline, uses):
     return found
 
 
-def constant_arguments(blocks, by_name):
+def constant_arguments(blocks, by_name, literals):
     """Block arguments with a single literal value on every incoming edge."""
-    literals = {op.res[0]: op for b in blocks for op in b.ops if op.name == "arith.constant"}
     incoming = defaultdict(set)
     for b in blocks:
         term = b.ops[-1]

@@ -230,3 +230,47 @@ def test_guarded_shift(tmp_path, bits):
     }}
     """,
     )
+
+
+def test_unsigned_endpoint_comparisons(tmp_path):
+    result = execute(
+        tmp_path,
+        """
+        func.func private @observe(i8) -> i8
+        func.func @bounds(%arg: i8) -> i1 {
+            %x = func.call @observe(%arg) : (i8) -> i8
+            %zero = arith.constant 0 : i8
+            %max = arith.constant -1 : i8
+            %a = arith.cmpi ult, %x, %zero : i8
+            %b = arith.cmpi uge, %x, %zero : i8
+            %c = arith.cmpi ugt, %zero, %x : i8
+            %d = arith.cmpi ule, %zero, %x : i8
+            %e = arith.cmpi ugt, %x, %max : i8
+            %f = arith.cmpi uge, %max, %x : i8
+            %g = arith.ori %a, %c : i1
+            %h = arith.ori %g, %e : i1
+            %i = arith.andi %b, %d : i1
+            %j = arith.andi %i, %f : i1
+            %k = arith.cmpi ult, %h, %j : i1
+            return %k : i1
+        }
+        func.func @negative(%x: i8) -> i1 {
+            %zero = arith.constant 0 : i8
+            %a = arith.cmpi slt, %x, %zero : i8
+            return %a : i1
+        }
+        """,
+        """
+        static unsigned calls;
+        uint8_t observe(uint8_t value) { ++calls; return value; }
+        int main(void) {
+            for (unsigned i = 0; i < 256; ++i) {
+                assert(bounds(i));
+                assert(negative(i) == (i >= 128));
+            }
+            assert(calls == 256);
+            return 0;
+        }
+        """,
+    )
+    assert "observe(" in result.source and " < 0u" not in result.source

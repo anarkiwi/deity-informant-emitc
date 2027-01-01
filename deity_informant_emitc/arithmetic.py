@@ -48,6 +48,29 @@ def _sign(typ):
     return _literal(typ, 1 << (_WIDTH[typ] - 1), mask=True)
 
 
+def fold_bounds(op, literals):
+    """Resolve unsigned comparisons at type limits before scheduling operand uses."""
+    pred = op.int_prop("predicate")
+    if pred not in (6, 7, 8, 9):
+        return
+    # Normalize to a < b or a >= b, impossible or certain at the endpoints.
+    a, b = op.args if pred in (6, 9) else reversed(op.args)
+    typ = op.types[0][0]
+    ctype(typ)
+    maximum = -1 if typ == "index" else (1 << _WIDTH[typ]) - 1
+    if b in literals and literals[b].int_prop("value") == 0:
+        bound = literals[b]
+    elif a in literals and literals[a].int_prop("value") in (-1, maximum):
+        bound = literals[a]
+    else:
+        return
+    op.record_origins += (bound.where,)
+    op.name = "arith.constant"
+    op.args = []
+    op.props = "value = " + ("true" if pred in (7, 9) else "false")
+    op.types = ((), ("i1",))
+
+
 def _compare(pred, typ, a, b):
     if not 0 <= pred < len(_PREDICATE):
         raise ValueError(f"invalid integer comparison predicate {pred}")

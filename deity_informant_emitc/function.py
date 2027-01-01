@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 
-from .arithmetic import ctype, expression, sign_test
+from .arithmetic import ctype, expression, fold_bounds, sign_test
 from . import semantics
 from .control import schedule
 from .expressions import cast, condition, constant, primary, select
@@ -32,9 +32,18 @@ class Function:
         self.foldable = set()
         self.shifts = {}
         self.name = op.prop("sym_name")
+        literals = {o.res[0]: o for b in self.blocks for o in b.ops if o.name == "arith.constant"}
+        self.literals = (
+            constant_arguments(self.blocks, self.by_name, literals) if module.options.inline else {}
+        )
+        for value in defaults:
+            self.literals.pop(value, None)
+        literals.update(self.literals)
         selectors = set()
         for b in self.blocks:
             for inst in b.ops:
+                if inst.name == "arith.cmpi":
+                    fold_bounds(inst, literals)
                 if (
                     module.indexed
                     and inst.name == "func.call"
@@ -49,11 +58,6 @@ class Function:
             if module.options.inline
             else set()
         )
-        self.literals = (
-            constant_arguments(self.blocks, self.by_name) if module.options.inline else {}
-        )
-        for value in defaults:
-            self.literals.pop(value, None)
         # Macro arguments lack the implicit byte conversion of a function parameter.
         self.inline.difference_update(selectors)
         operands = expanded(self.blocks, self.inline, self.forwarded)
@@ -154,7 +158,7 @@ class Function:
                             self.zeros.add(v)
                         if all(u.name.startswith("memref.") for u in self.uses[v]):
                             self.values[v] = str(op.int_prop("value"))
-                self.origins[v] = (op.where,)
+                self.origins[v] = (*op.record_origins, op.where)
             elif v in self.forwarded:
                 self.origins[v] = (op.where,)
             elif v not in self.inline:
