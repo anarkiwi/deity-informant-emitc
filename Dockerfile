@@ -32,15 +32,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends g++ libmlir-22-
 COPY --from=build /native /native
 RUN LLVM_CONFIG=llvm-config-22 sh /native/build-reader.sh /irbridge-read
 
+FROM base AS bare
+WORKDIR /src
+COPY --from=build /dist /dist
+COPY pyproject.toml tools/bare_imports.py ./
+RUN pip install --no-cache-dir /dist/*.whl && pip check && python bare_imports.py > /bare.txt
+
 FROM tools AS test
 ENV PATH="/venv/bin:${PATH}" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 COPY --from=build /venv /venv
 COPY --from=build /dist /dist
+COPY --from=bare /bare.txt /bare.txt
 COPY --from=reader /irbridge-read /usr/local/bin/
 WORKDIR /src
 COPY pyproject.toml .
 COPY deity_informant_emitc deity_informant_emitc
 COPY tests tests
+COPY tools tools
 WORKDIR /checks
 COPY pyproject.toml .
 COPY tests tests

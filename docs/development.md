@@ -6,11 +6,19 @@ and runs the tests against the installed wheel.
 
 ```sh
 python -m pip install -e '.[dev]'
-black --check deity_informant_emitc tests
-pylint deity_informant_emitc tests
+black --check deity_informant_emitc tests tools
+pylint deity_informant_emitc tests tools
+lint-imports
+deptry deity_informant_emitc
+git ls-files | python tools/manifests.py
 pysayme check --behaviour
 pytest tests/ -n auto --dist=worksteal --cov=deity_informant_emitc --cov-fail-under=86
 ```
+
+`lint-imports` keeps the package from importing a CPU, the lifter or an analysis.
+`deptry` compares imports with declared dependencies. `tools/manifests.py` rejects
+exact pins on family packages and manifests without a Dependabot entry. The Docker
+build also imports every module from a wheel installed without extras.
 
 The differential tests compare C99 with an independent lowering through
 LLVM. Include an executable case for each change to integer semantics,
