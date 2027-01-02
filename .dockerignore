@@ -4,5 +4,6 @@
 !LICENSE
 !deity_informant_emitc/
 !tests/
+!tools/
 **/__pycache__/
 **/*.pyc

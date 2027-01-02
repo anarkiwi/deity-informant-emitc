@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deity-informant-emitc"
-version = "0.3.0"
+version = "0.3.1"
 description = "Emit standalone C99 from integer and control-flow MLIR"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -27,12 +27,15 @@ Repository = "https://github.com/anarkiwi/deity-informant-emitc"
 dev = [
     "black",
     "build",
+    "deptry",
+    "import-linter",
     "pylint",
     "pysayme>=0.17",
     "pytest",
     "pytest-cov",
     "pytest-timeout",
     "pytest-xdist",
+    "pyyaml",
 ]
 
 [tool.setuptools]
@@ -69,7 +72,35 @@ disable = [
 ]
 
 [tool.pysayme]
-roots = ["deity_informant_emitc", "tests"]
+roots = ["deity_informant_emitc", "tests", "tools"]
 strict-roots = true
 strict-reasons = true
 behaviour = true
+
+[tool.importlinter]
+root_package = "deity_informant_emitc"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "C emission reads MLIR through llvm-irbridge and knows no CPU, lifter or analysis"
+type = "forbidden"
+source_modules = ["deity_informant_emitc"]
+forbidden_modules = [
+    "deity_informant",
+    "deity_informant_6502",
+    "deity_informant_68000",
+    "deity_informant_6809",
+    "deity_informant_analysis",
+    "deity_informant_evidence",
+    "deity_informant_ir",
+    "deity_informant_memory",
+    "deity_informant_z80",
+    "deity_informant_zcode",
+    "deity_informant_zil",
+    "dezorkify",
+]
+
+[tool.deptry]
+optional_dependencies_dev_groups = ["dev"]
+
+[tool.boundaries.extras]
